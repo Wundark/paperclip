@@ -1,0 +1,449 @@
+import {
+  chatActions,
+  chatConversations,
+  chatEndpointResources,
+  type Db,
+} from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { conflict, forbidden, unprocessable } from "../../errors.js";
+import type { TelegramTaskAuthority } from "./telegram-authority.js";
+
+export type TelegramApiResult<T = unknown> = {
+  ok: boolean;
+  result?: T;
+  description?: string;
+  error_code?: number;
+  parameters?: {
+    retry_after?: number;
+    migrate_to_chat_id?: number;
+  };
+};
+
+export class TelegramBotApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly retryAfterSeconds?: number;
+  readonly transportUncertain: boolean;
+
+  constructor(
+    status: number,
+    message: string,
+    code: string,
+    opts?: { retryAfterSeconds?: number; transportUncertain?: boolean },
+  ) {
+    super(message);
+    this.name = "TelegramBotApiError";
+    this.status = status;
+    this.code = code;
+    this.retryAfterSeconds = opts?.retryAfterSeconds;
+    this.transportUncertain = opts?.transportUncertain ?? false;
+  }
+}
+
+export function parseRetryAfterSeconds(
+  headerValue: string | null,
+  bodyRetryAfter?: number,
+): number | undefined {
+  if (typeof bodyRetryAfter === "number" && Number.isFinite(bodyRetryAfter) && bodyRetryAfter > 0) {
+    return Math.ceil(bodyRetryAfter);
+  }
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  const asNum = Number(trimmed);
+  if (Number.isFinite(asNum) && asNum > 0) return Math.ceil(asNum);
+  const asDate = Date.parse(trimmed);
+  if (!Number.isNaN(asDate)) {
+    const delta = Math.ceil((asDate - Date.now()) / 1000);
+    return delta > 0 ? delta : 1;
+  }
+  return undefined;
+}
+
+export async function telegramBotApiCall<T = unknown>(
+  botToken: string,
+  method: string,
+  payload: Record<string, unknown> | FormData,
+  fetchImpl: typeof fetch = fetch,
+): Promise<T> {
+  const url = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/${method}`;
+  let response: Response;
+  try {
+    response =
+      payload instanceof FormData
+        ? await fetchImpl(url, { method: "POST", body: payload })
+        : await fetchImpl(url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+  } catch (err) {
+    throw new TelegramBotApiError(
+      502,
+      `Telegram transport error during ${method}: ${err instanceof Error ? err.message : String(err)}`,
+      "telegram_transport_uncertain",
+      { transportUncertain: true },
+    );
+  }
+
+  let body: TelegramApiResult<T> | null = null;
+  try {
+    body = (await response.json()) as TelegramApiResult<T>;
+  } catch {
+    body = null;
+  }
+
+  if (response.status === 429 || body?.error_code === 429) {
+    const retryAfterSeconds =
+      parseRetryAfterSeconds(
+        response.headers.get("retry-after"),
+        body?.parameters?.retry_after,
+      ) ?? 5;
+    throw new TelegramBotApiError(
+      429,
+      body?.description ?? `Telegram rate limited ${method}`,
+      "telegram_rate_limited",
+      { retryAfterSeconds },
+    );
+  }
+
+  if (!response.ok || !body?.ok) {
+    const status = response.status >= 500 ? 502 : response.status >= 400 ? response.status : 400;
+    throw new TelegramBotApiError(
+      status,
+      body?.description ?? `Telegram ${method} failed with HTTP ${response.status}`,
+      status === 502 ? "telegram_transport_uncertain" : "telegram_api_error",
+      { transportUncertain: status === 502 },
+    );
+  }
+
+  return body.result as T;
+}
+
+export type TelegramChatInfo = {
+  id: number;
+  type: "private" | "group" | "supergroup" | "channel";
+  title?: string;
+  username?: string;
+  first_name?: string;
+  last_name?: string;
+  is_forum?: boolean;
+  description?: string;
+};
+
+export type TelegramChatMemberInfo = {
+  status: "creator" | "administrator" | "member" | "restricted" | "left" | "kicked";
+  is_member?: boolean;
+  user: {
+    id: number;
+    is_bot?: boolean;
+    first_name?: string;
+    last_name?: string;
+    username?: string;
+  };
+  custom_title?: string;
+};
+
+function isActiveMember(member: TelegramChatMemberInfo | null | undefined): boolean {
+  if (!member) return false;
+  if (member.status === "creator" || member.status === "administrator" || member.status === "member") {
+    return true;
+  }
+  if (member.status === "restricted") {
+    return member.is_member !== false;
+  }
+  return false;
+}
+
+export function isTelegramPrivateChatId(chatId: string): boolean {
+  return !chatId.startsWith("-");
+}
+
+export function isTelegramChatPrivateSource(chat: Pick<TelegramChatInfo, "type" | "username">): boolean {
+  if (chat.type === "private") return true;
+  return !chat.username || chat.username.trim().length === 0;
+}
+
+export async function verifyTelegramChatMembership(
+  authority: TelegramTaskAuthority,
+  chatId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  chat: TelegramChatInfo;
+  isPrivateSource: boolean;
+}> {
+  if (isTelegramPrivateChatId(chatId)) {
+    if (chatId !== authority.telegramUserId) {
+      throw forbidden(
+        "Cannot access another person's 1:1 Telegram DM with the bot",
+        { code: "telegram_dm_access_denied" },
+      );
+    }
+    let chat: TelegramChatInfo;
+    try {
+      chat = await telegramBotApiCall<TelegramChatInfo>(
+        authority.botToken,
+        "getChat",
+        { chat_id: chatId },
+        fetchImpl,
+      );
+    } catch {
+      chat = { id: Number(chatId), type: "private" };
+    }
+    return { chat, isPrivateSource: true };
+  }
+
+  let chat: TelegramChatInfo;
+  try {
+    chat = await telegramBotApiCall<TelegramChatInfo>(
+      authority.botToken,
+      "getChat",
+      { chat_id: chatId },
+      fetchImpl,
+    );
+  } catch (err) {
+    if (err instanceof TelegramBotApiError && err.status === 429) throw err;
+    throw forbidden("Telegram chat is not accessible to this bot", {
+      code: "telegram_chat_inaccessible",
+    });
+  }
+
+  if (chat.type === "private") {
+    if (String(chat.id) !== authority.telegramUserId) {
+      throw forbidden(
+        "Cannot access another person's 1:1 Telegram DM with the bot",
+        { code: "telegram_dm_access_denied" },
+      );
+    }
+    return { chat, isPrivateSource: true };
+  }
+
+  const [botMember, requesterMember] = await Promise.all([
+    telegramBotApiCall<TelegramChatMemberInfo>(
+      authority.botToken,
+      "getChatMember",
+      { chat_id: chatId, user_id: Number(authority.botUserId) },
+      fetchImpl,
+    ).catch(() => null),
+    telegramBotApiCall<TelegramChatMemberInfo>(
+      authority.botToken,
+      "getChatMember",
+      { chat_id: chatId, user_id: Number(authority.telegramUserId) },
+      fetchImpl,
+    ).catch(() => null),
+  ]);
+
+  if (!isActiveMember(botMember)) {
+    throw forbidden("Bot is not an active member of this Telegram chat", {
+      code: "telegram_bot_not_member",
+    });
+  }
+  if (!isActiveMember(requesterMember)) {
+    throw forbidden("Linked requester is not an active member of this Telegram chat", {
+      code: "telegram_requester_not_member",
+    });
+  }
+
+  return {
+    chat,
+    isPrivateSource: isTelegramChatPrivateSource(chat),
+  };
+}
+
+/**
+ * Enforces cross-chat private research boundary and commits a durable
+ * `telegram_private_source` marker BEFORE returning retrieved private content.
+ */
+export async function enforceAndRecordTelegramPrivateSource(
+  db: Db,
+  authority: TelegramTaskAuthority,
+  chatId: string,
+  isPrivateSource: boolean,
+): Promise<void> {
+  if (!isPrivateSource) return;
+
+  // Refuse cross-chat private reads from a shared group-origin task.
+  if (
+    authority.conversation &&
+    !authority.conversation.isDirectMessage &&
+    authority.conversation.externalConversationId !== chatId
+  ) {
+    throw forbidden(
+      "Cross-chat private reads are forbidden from a shared Telegram group task. Move to a 1:1 DM with the bot for private research.",
+      { code: "telegram_cross_chat_private_research_forbidden" },
+    );
+  }
+
+  const providerActionId = `telegram-private:${authority.issueId}:${chatId}:${authority.telegramUserId}`;
+  await db
+    .insert(chatActions)
+    .values({
+      companyId: authority.endpoint.companyId,
+      endpointId: authority.endpoint.id,
+      conversationId: authority.conversation?.id ?? null,
+      principalId: authority.principalId,
+      kind: "telegram_private_source",
+      providerActionId,
+      status: "processed",
+      payload: {
+        issueId: authority.issueId,
+        chatId,
+        requesterId: authority.telegramUserId,
+      },
+      result: null,
+    })
+    .onConflictDoNothing();
+}
+
+/**
+ * Checks whether publishing/writing to `targetChatId` is allowed under the
+ * private-source taint boundary for `(companyId, endpointId, issueId)`.
+ *
+ * When any `telegram_private_source` marker exists for this issue, writes and
+ * automatic `chat_publications` are restricted to:
+ *   - that exact source chat (when only a single source chat is tainted), OR
+ *   - the linked requester's 1:1 DM (`requesterTelegramUserId`).
+ */
+export async function telegramPublicationAllowed(
+  db: Pick<Db, "select">,
+  companyId: string,
+  endpointId: string,
+  issueId: string,
+  targetChatId: string,
+  requesterTelegramUserId: string | null,
+): Promise<boolean> {
+  const markers = await db
+    .select({ payload: chatActions.payload })
+    .from(chatActions)
+    .where(
+      and(
+        eq(chatActions.companyId, companyId),
+        eq(chatActions.endpointId, endpointId),
+        eq(chatActions.kind, "telegram_private_source"),
+        eq(chatActions.status, "processed"),
+      ),
+    );
+
+  const issueMarkers = markers.filter(
+    (m) => m.payload && m.payload.issueId === issueId,
+  );
+  if (issueMarkers.length === 0) return true;
+
+  const sourceChatIds = new Set(
+    issueMarkers
+      .map((m) => (typeof m.payload.chatId === "string" ? m.payload.chatId : ""))
+      .filter(Boolean),
+  );
+  const requesterIds = new Set(
+    issueMarkers
+      .map((m) =>
+        typeof m.payload.requesterId === "string" ? m.payload.requesterId : "",
+      )
+      .filter(Boolean),
+  );
+
+  // Target is the linked requester's 1:1 DM.
+  if (requesterTelegramUserId && targetChatId === requesterTelegramUserId) {
+    return true;
+  }
+  if (requesterIds.size === 1 && requesterIds.has(targetChatId)) {
+    return true;
+  }
+
+  // Target is the exact single tainted source chat.
+  if (sourceChatIds.size === 1 && sourceChatIds.has(targetChatId)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Allowed Chats & Groups controls writes and responses, NOT reads.
+ */
+export async function assertTelegramWriteDestinationAllowed(
+  db: Db,
+  authority: TelegramTaskAuthority,
+  chatId: string,
+): Promise<void> {
+  const allowedByTaint = await telegramPublicationAllowed(
+    db,
+    authority.endpoint.companyId,
+    authority.endpoint.id,
+    authority.issueId,
+    chatId,
+    authority.telegramUserId,
+  );
+  if (!allowedByTaint) {
+    throw forbidden(
+      "Destination blocked by private-source taint boundary; private content may only be sent to its exact source chat or the linked requester's 1:1 DM",
+      { code: "telegram_private_source_taint_blocked" },
+    );
+  }
+
+  if (isTelegramPrivateChatId(chatId)) {
+    if (chatId !== authority.telegramUserId) {
+      throw forbidden(
+        "Cannot send 1:1 Telegram DMs to another person",
+        { code: "telegram_dm_access_denied" },
+      );
+    }
+    if (!authority.endpoint.allowDirectMessages) {
+      throw forbidden(
+        "Direct messages are disabled for this Telegram bot",
+        { code: "telegram_dm_disabled" },
+      );
+    }
+    return;
+  }
+
+  if (!authority.endpoint.allowGroupChats) {
+    throw forbidden(
+      "Group chats are disabled for this Telegram bot",
+      { code: "telegram_group_chats_disabled" },
+    );
+  }
+
+  const [resource] = await db
+    .select()
+    .from(chatEndpointResources)
+    .where(
+      and(
+        eq(chatEndpointResources.companyId, authority.endpoint.companyId),
+        eq(chatEndpointResources.endpointId, authority.endpoint.id),
+        eq(chatEndpointResources.providerResourceId, chatId),
+      ),
+    )
+    .limit(1);
+
+  if (!resource || !resource.enabled || resource.availability !== "available") {
+    throw forbidden(
+      "Telegram chat is not enabled in Allowed Chats & Groups for bot writes",
+      { code: "telegram_destination_not_allowed" },
+    );
+  }
+}
+
+export async function findTelegramConversationForChat(
+  db: Db,
+  authority: TelegramTaskAuthority,
+  chatId: string,
+  messageThreadId?: number,
+) {
+  const threadKey = messageThreadId ? String(messageThreadId) : null;
+  const rows = await db
+    .select()
+    .from(chatConversations)
+    .where(
+      and(
+        eq(chatConversations.companyId, authority.endpoint.companyId),
+        eq(chatConversations.endpointId, authority.endpoint.id),
+        eq(chatConversations.externalConversationId, chatId),
+      ),
+    );
+  if (threadKey) {
+    return rows.find((r) => r.externalThreadId === threadKey) ?? rows[0] ?? null;
+  }
+  return rows[0] ?? null;
+}
+
+export { conflict, unprocessable };

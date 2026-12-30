@@ -40,6 +40,7 @@ import { preparedSkillSource } from "../native-runtime/skill-asset-cache.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments, withConnectorResources } from "../connector-runtime.js";
 import { withSlackPreparationScope } from "../connectors/slack-authority.js";
 import { withMicrosoftTeamsPreparationScope } from "../connectors/microsoft-teams-authority.js";
+import { withTelegramPreparationScope } from "../connectors/telegram-authority.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
 import { resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
@@ -867,7 +868,10 @@ async function prepareHeartbeatExecutionConfigurationInner(
       () => withMicrosoftTeamsPreparationScope(
         db,
         { companyId: agent.companyId, agentId: agent.id, runId: run.id },
-        () => {
+        () => withTelegramPreparationScope(
+          db,
+          { companyId: agent.companyId, agentId: agent.id, runId: run.id },
+          () => {
         // Start the single skill selection before concurrent discovery can
         // occupy the pool and force it to open a new database connection.
         const skillsPreparation = (preconfiguredHome || storedVersionsInvalid ? Promise.resolve([])
@@ -911,7 +915,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
           mcpSkillsPreparation,
           prepareMcpAppContext(),
         ]);
-      },
+        },
+        ),
       ),
     ),
   );
