@@ -2114,7 +2114,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         (endpoint.provider === "microsoft-teams" && teamsOrphanFollowUp(thread.id, message.id));
       const setupDestinationCanBeEnabledByEarlierMention =
         (endpoint.provider === "github" ||
-          endpoint.provider === "discord" ||
           (endpoint.provider === "microsoft-teams" &&
             teamsRootMentionCanEnableSetupDestination(resource))) &&
         !thread.isDM &&
@@ -4294,6 +4293,7 @@ return {
         await Promise.allSettled([...discordGatewayStopTasks]);
         await slackRegistration.close();
         await microsoftTeamsAppPackage.close();
+        await discordAvatarService.close();
         await Promise.all(
           allOwnedGateways.map((ownership) =>
             releaseDiscordGatewayLeaseRow(ownership),

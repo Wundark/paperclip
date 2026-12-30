@@ -813,6 +813,19 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
         },
         "owner-user",
       );
+      await context.service.update(
+        endpoint.id,
+        { allowUnlinkedPeople: true },
+        "owner-user",
+      );
+      const discoveredResources = await context.service.listResources(endpoint.id);
+      if (discoveredResources.length > 0) {
+        await context.service.replaceResources(
+          endpoint.id,
+          discoveredResources.map((r) => ({ id: r.id, enabled: true })),
+          "owner-user",
+        );
+      }
       const initialCallbacks = context.runtime.configurations.get(
         endpoint.id,
       )!.callbacks;
@@ -2898,7 +2911,7 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
       ) as unknown as typeof globalThis.fetch;
 
       const { runtime, service } = createService(new FakeChatSdkRuntime(), providerFetch, {
-        getPublicBaseUrl: () => "https://paperclip.example.test",
+        publicBaseUrl: "https://paperclip.example.test",
       });
 
       const created = await service.create(
@@ -3019,7 +3032,40 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
       const replyText = reply.kind === "accepted" ? (reply.content ?? "") : "";
       const tokenMatch = replyText.match(/token=([A-Za-z0-9._-]+)/);
       expect(tokenMatch?.[1]).toBeTruthy();
-      await service.confirmIdentityLink(tokenMatch![1]!, "owner-user");
+      await service.confirmIdentityLink(tokenMatch![1]!, "owner-user", null);
+
+      // Even after linking, a root @mention in a disabled channel while verifying
+      // must be rejected and must never auto-enable the channel.
+      const resourcesBeforeMention = await service.listResources(created.id);
+      const disabledChannel = resourcesBeforeMention.find(
+        (r) => r.type === "channel" && !r.enabled,
+      );
+      expect(disabledChannel).toBeDefined();
+      const rootThreadId = `discord:${guildId}:${disabledChannel!.providerResourceId}:888888888888888888`;
+      const admittedDisabled = await callbacks!.onDiscordRootMentionAdmission!({
+        endpointId: created.id,
+        guildId,
+        channelId: disabledChannel!.providerResourceId,
+        messageId: "888888888888888888",
+        message: {
+          ...makeMessage({
+            id: "888888888888888888",
+            text: "@maya should not activate disabled channel",
+            mentioned: true,
+            userId: "444444444444444444",
+          }),
+          threadId: rootThreadId,
+        } as Message,
+        threadId: rootThreadId,
+        userId: "444444444444444444",
+      });
+      expect(admittedDisabled).toBe(false);
+      const resourcesAfterMention = await service.listResources(created.id);
+      expect(
+        resourcesAfterMention.find(
+          (r) => r.providerResourceId === disabledChannel!.providerResourceId,
+        )?.enabled,
+      ).toBe(false);
 
       // Now finish setup succeeds without sending a test message!
       const finished = await service.finishSlackSetup(created.id, "owner-user");

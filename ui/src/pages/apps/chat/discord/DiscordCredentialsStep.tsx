@@ -160,7 +160,9 @@ export function DiscordCredentialsStep({
                   <CircleHelp className="size-4" />
                 </button>
               </TooltipTrigger>
-              <TooltipContent className="max-w-xs text-xs">
+              <TooltipContent
+                className={cn("max-w-xs text-xs", ANALYTICS_MASK_CLASS)}
+              >
                 Found in Discord Developer Portal → General Information →
                 Application ID. It is a 17–20 digit number (not the Public Key).
               </TooltipContent>
@@ -293,7 +295,9 @@ export function DiscordCredentialsStep({
                   <CircleHelp className="size-4" />
                 </button>
               </TooltipTrigger>
-              <TooltipContent className="max-w-xs text-xs">
+              <TooltipContent
+                className={cn("max-w-xs text-xs", ANALYTICS_MASK_CLASS)}
+              >
                 Turn on Developer Mode in Discord User Settings → Advanced,
                 right-click your server icon, and select Copy Server ID.
               </TooltipContent>

@@ -725,7 +725,7 @@ function Settings({
               updateEndpoint.mutate({ allowDirectMessages })
             }
           />
-          {(endpoint.provider === "slack" || endpoint.provider === "discord") && (
+          {endpoint.provider === "slack" && (
             <SettingToggle
               label="Require at-mention in channels"
               detail="In channels, require an @mention to start a conversation with this bot. Replies in existing threads and direct messages do not require an @mention. Direct messages must be allowed above."

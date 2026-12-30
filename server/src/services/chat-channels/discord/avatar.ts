@@ -296,6 +296,7 @@ export function createDiscordAvatarService(
         agentAppearance: agent.appearance,
       });
       const png = await renderDiscordBotAvatarPng(sourceBytes);
+      await credentialLease.assertOwned(db);
       const uploaded = await uploadDiscordBotAvatar({
         botToken,
         png,
@@ -379,6 +380,8 @@ export function createDiscordAvatarService(
           agentAppearance: row.agentAppearance,
         });
         const png = await renderDiscordBotAvatarPng(sourceBytes);
+        await managementContext?.reauthorize();
+        await credentialLease.assertOwned(db);
         let uploaded: { botAvatarUrl: string | null };
         try {
           uploaded = await uploadDiscordBotAvatar({
@@ -441,5 +444,8 @@ export function createDiscordAvatarService(
     renderDiscordAvatarForEndpoint,
     syncDiscordBotAvatarBestEffort,
     syncDiscordBotAvatar,
+    async close() {
+      await avatarPool?.close();
+    },
   };
 }

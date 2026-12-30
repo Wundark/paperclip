@@ -520,8 +520,8 @@ function providerSetupState(
         if (input.allowDirectMessages !== undefined)
           values.allowDirectMessages = input.allowDirectMessages;
         if (input.requireAtMention !== undefined) {
-          if (!["slack", "discord"].includes(existing.endpoint.provider))
-            throw unprocessable("Require at-mention only applies to Slack and Discord connections");
+          if (existing.endpoint.provider !== "slack")
+            throw unprocessable("Require at-mention only applies to Slack connections");
           values.requireAtMention = input.requireAtMention;
         }
         if (input.allowGroupChats && existing.endpoint.provider === "imessage-photon" && (!existing.endpoint.botExternalId || existing.endpoint.botExternalId.startsWith("photon-project:")))

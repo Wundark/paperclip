@@ -20,6 +20,10 @@ import { Input } from "@/components/ui/input";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
+import {
+  chatEndpointSetupPrincipalsQuery,
+  chatEndpointSetupResumeQuery,
+} from "@/lib/chat-endpoint-setup-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { sanitizedSetupErrorMessage } from "../chat-setup-error";
@@ -65,11 +69,11 @@ export function DiscordSetup() {
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
   });
-  const resumeQuery = useQuery({
-    queryKey: ["chat-endpoint-setup-resume", resumeEndpointId],
-    queryFn: () => chatEndpointsApi.get(resumeEndpointId),
-    enabled: Boolean(resumeEndpointId),
-  });
+  const resumeQuery = useQuery(
+    chatEndpointSetupResumeQuery(resumeEndpointId, {
+      enabled: Boolean(resumeEndpointId),
+    }),
+  );
   const resumeView = useQueryView(resumeQuery);
 
   const previousResumeEndpointIdRef = useRef(resumeEndpointId);
@@ -112,15 +116,16 @@ export function DiscordSetup() {
   const local = healthQuery.data?.deploymentMode === "local_trusted";
   const currentUserId = local ? "local-board" : sessionQuery.data?.user.id;
 
-  const principalsQuery = useQuery({
-    queryKey: queryKeys.chatEndpoints.principals(endpoint?.id ?? ""),
-    queryFn: () => chatEndpointsApi.listPrincipals(endpoint!.id),
-    enabled: Boolean(
-      endpoint?.id &&
-        (endpoint.setup?.step === "test" ||
-          endpoint.setup?.step === "complete"),
-    ),
-  });
+  const principalsQuery = useQuery(
+    chatEndpointSetupPrincipalsQuery(endpoint?.id ?? "", {
+      enabled: Boolean(
+        endpoint?.id &&
+          (endpoint.setup?.step === "test" ||
+            endpoint.setup?.step === "complete"),
+      ),
+      currentUserId,
+    }),
+  );
   useEffect(() => {
     if (!principalsQuery.data || !currentUserId) return;
     const linked = principalsQuery.data.some(

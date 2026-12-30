@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, Copy, ExternalLink, Loader2 } from "lucide-react";
-import { chatEndpointsApi, type ChatEndpoint } from "@/api/chatEndpoints";
+import { type ChatEndpoint } from "@/api/chatEndpoints";
 import { SetupWizardFooter } from "@/components/SetupWizard";
 import { Button } from "@/components/ui/button";
+import { chatEndpointSetupTestStatusQuery } from "@/lib/chat-endpoint-setup-query";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { discordServerLink } from "./setup-state";
 
@@ -27,14 +28,11 @@ export function DiscordTryStep({
   const setupAlreadyComplete =
     endpoint.setup?.step === "complete" && endpoint.status === "active";
 
-  const testStatusQuery = useQuery({
-    queryKey: ["chat-endpoint-setup-test-status", endpoint.id],
-    queryFn: () => chatEndpointsApi.setupTestStatus(endpoint.id),
-    enabled: Boolean(endpoint.id && identityReady && !setupAlreadyComplete),
-    refetchInterval: (query) =>
-      query.state.data?.messageReceivedAt ? false : 2_000,
-    refetchIntervalInBackground: false,
-  });
+  const testStatusQuery = useQuery(
+    chatEndpointSetupTestStatusQuery(endpoint.id, {
+      enabled: Boolean(endpoint.id && identityReady && !setupAlreadyComplete),
+    }),
+  );
 
   const cleanBotHandle =
     endpoint.botUsername?.replace(/^@/, "").trim() || agentName;
