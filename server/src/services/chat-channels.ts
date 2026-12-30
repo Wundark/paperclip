@@ -55,6 +55,7 @@ import { createGitHubWebhookEvents } from "./chat-channels/github/webhook-events
 import { createSlackTaskStartResolution } from "./chat-channels/slack/task-start-resolution.js";
 import { createSlackBoardMessages } from "./chat-channels/slack/board-messages.js";
 import { createTeamsBoardMessages } from "./chat-channels/microsoft-teams/board-messages.js";
+import { createTelegramBoardMessages } from "./chat-channels/telegram/board-messages.js";
 import { PROVIDER_LABELS, CAPABILITIES } from "./chat-channels/provider-catalog.js";
 import { createMessageResourceAdmission } from "./chat-channels/inbound/resource-admission.js";
 import type { DiscordGatewayOwnership } from "./chat-channels/runtime-types.js";
@@ -1052,6 +1053,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { resolveSlackTaskStart } = createSlackTaskStartResolution(db, { endpointRecord, withCredentialMutationLease, runtimeFor, runtimeContextForRecord, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, sponsorAllowsGuest, nonDirectDestinationAllowed, finalizeSlackTaskStartFailure, admitConfirmedSlackTaskStart, get deferWebhookProcessing() { return options.deferWebhookProcessing; } });
   const { processPendingSlackBoardMessages } = createSlackBoardMessages(db, { endpointRecord, resolveCredentials, fetchImpl, get heartbeat() { return options.heartbeat; } });
   const { processPendingTeamsBoardMessages } = createTeamsBoardMessages(db, { endpointRecord, fetchImpl, get heartbeat() { return options.heartbeat; } });
+  const { processPendingTelegramBoardMessages } = createTelegramBoardMessages(db, { endpointRecord, fetchImpl, get heartbeat() { return options.heartbeat; } });
   const { handleSlackSlashCommand } = createSlackCommands(db, {
     runtime, runtimeFor, handleSdkMessage, stageProviderEffect, scheduleProviderEffect, ensurePrincipal,
     runtimeCallbackEndpoint, getPublicBaseUrl, canonicalProviderResourceId, nonDirectDestinationAllowed,
@@ -3659,6 +3661,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       processPendingGitHubWebhookIngress(limit),
       processPendingProviderEffects(limit), processPendingSlackBoardMessages(limit),
       processPendingTeamsBoardMessages(limit),
+      processPendingTelegramBoardMessages(limit),
       processPendingSlackTaskStarts(limit), processPendingReceiptReactions(limit),
       processPendingSlackSessionStops(limit), slackRegistration.processPendingVerificationMessages(limit),
     ]);
@@ -4178,7 +4181,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
 
   const { replayPublication, resolvePublication, resolveProviderEffect } = createChatPublicationResolution(db, { endpointRecord, withCredentialMutationLease, teamsTransferProtocol, commitTaskControlCompletion, processPendingPublications, processProviderEffect });
   const { prepareTeamsBoardSend } = createTeamsBoardSendPreparation(db, { endpointRecord, runtimeFor });
-  const { getPublicationBatchStatus, publishComment, publishBoardMessage } = createChatPublicationRequests(db, { endpointRecord, stageTeamsBoardFileIntent, processPendingSlackBoardMessages, processPendingTeamsBoardMessages, processPendingPublications, prepareTeamsBoardSend });
+  const { getPublicationBatchStatus, publishComment, publishBoardMessage } = createChatPublicationRequests(db, { endpointRecord, stageTeamsBoardFileIntent, processPendingSlackBoardMessages, processPendingTeamsBoardMessages, processPendingTelegramBoardMessages, processPendingPublications, prepareTeamsBoardSend });
 return {
     registerInteractionContinuationWork,
     registerGitHubReviewCheckWork: githubReviewCheckService(db, fetchImpl).registerCheckWork,
@@ -4259,6 +4262,7 @@ return {
     hasPendingTelegramSubscriptionDiscovery,
     processPendingSlackBoardMessages,
     processPendingTeamsBoardMessages,
+    processPendingTelegramBoardMessages,
     processPendingSlackTaskStarts,
     processPendingVerificationMessages: slackRegistration.processPendingVerificationMessages,
     nextVerificationMessageAt: slackRegistration.nextVerificationMessageAt,
