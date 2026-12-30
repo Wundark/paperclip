@@ -159,6 +159,7 @@ export interface ChatEndpoint {
     credentialRotationId?: string | null;
     webhookSecretConfigured?: boolean;
     botTokenConfigured?: boolean;
+    avatarSyncedAt?: string | null;
     callbackSurfaces?: {
       events: ChatCallbackSurfaceState;
       interactivity: ChatCallbackSurfaceState;
@@ -248,6 +249,10 @@ export const chatEndpointsApi = {
     api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/slack/resume`, {}),
   inspectPhoton: (endpointId: string, input: { projectId: string; projectSecret: string }) =>
     api.post<PhotonProjectInspection>(`/chat-endpoints/${endpointId}/photon/inspect`, input),
+  syncDiscordAvatar: (endpointId: string) =>
+    api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/discord/avatar`, {}),
+  discordAvatarDownloadUrl: (endpointId: string) =>
+    `/api/chat-endpoints/${endpointId}/discord/avatar.png`,
   generateSetupSecret: (endpointId: string) =>
     api.post<ChatEndpointSetupSecret>(
       `/chat-endpoints/${endpointId}/setup-secret`,

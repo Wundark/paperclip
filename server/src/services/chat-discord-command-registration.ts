@@ -107,6 +107,11 @@ export function discordPaperclipCommandDefinition(publicOwnerId: string) {
     options: [
       {
         type: 1,
+        name: "connect",
+        description: "Link your Discord account to Paperclip",
+      },
+      {
+        type: 1,
         name: "status",
         description: "Show the current Paperclip task",
       },
@@ -128,24 +133,41 @@ export function discordPaperclipCommandDefinition(publicOwnerId: string) {
   };
 }
 
-// One explicitly shipped prior definition. This is maintenance evidence only:
-// it never enables command handling before a current definition is confirmed.
-function priorCloseCopyDefinition(id: string) {
+// Explicitly shipped prior definitions. Maintenance evidence only: they never
+// enable command handling before the current definition is confirmed.
+function priorThreeOptionDefinition(id: string) {
   const definition = discordPaperclipCommandDefinition(id);
-  definition.options[2]!.description = "Close the current Paperclip task";
+  return {
+    ...definition,
+    options: definition.options.filter((option) => option.name !== "connect"),
+  };
+}
+
+function priorCloseCopyDefinition(id: string) {
+  const definition = priorThreeOptionDefinition(id);
+  definition.options[2] = {
+    ...definition.options[2]!,
+    description: "Close the current Paperclip task",
+  };
   return definition;
 }
 
-function definitionDigest(id: string, priorCloseCopy = false): string {
-  return createHash("sha256")
-    .update(
-      JSON.stringify(
-        priorCloseCopy
-          ? priorCloseCopyDefinition(id)
-          : discordPaperclipCommandDefinition(id),
-      ),
-    )
-    .digest("hex");
+function knownPriorDefinitions(id: string) {
+  return [priorThreeOptionDefinition(id), priorCloseCopyDefinition(id)];
+}
+
+function hashDefinition(definition: unknown): string {
+  return createHash("sha256").update(JSON.stringify(definition)).digest("hex");
+}
+
+function definitionDigest(id: string): string {
+  return hashDefinition(discordPaperclipCommandDefinition(id));
+}
+
+function matchesKnownPriorDigest(id: string, storedDigest: string): boolean {
+  return knownPriorDefinitions(id).some(
+    (definition) => hashDefinition(definition) === storedDigest,
+  );
 }
 
 /** Persist this prepared descriptor before calling reconcile; its CAS must
@@ -189,7 +211,7 @@ export function parseDiscordCommandRegistration(
     storedDigest === definitionDigest(state.ownerId) ||
     (allowKnownPriorDefinition &&
       state.phase === "registered" &&
-      storedDigest === definitionDigest(state.ownerId, true))
+      matchesKnownPriorDigest(state.ownerId, storedDigest))
     ? freezeState(state)
     : null;
 }
@@ -245,9 +267,12 @@ const optionSchema = z
 function exactDefinition(
   command: RemoteCommand,
   id: string,
-  priorCloseCopy = false,
+  allowKnownPrior = false,
 ): boolean {
-  const options = z.array(optionSchema).length(3).safeParse(command.options);
+  const expectedDefinitions = allowKnownPrior
+    ? knownPriorDefinitions(id)
+    : [discordPaperclipCommandDefinition(id)];
+  const options = z.array(optionSchema).min(3).max(4).safeParse(command.options);
   if (
     !options.success ||
     command.guild_id !== undefined ||
@@ -269,13 +294,9 @@ function exactDefinition(
     contexts: command.contexts,
     nsfw: command.nsfw ?? false,
   };
-  return (
-    JSON.stringify(normalized) ===
-    JSON.stringify(
-      priorCloseCopy
-        ? priorCloseCopyDefinition(id)
-        : discordPaperclipCommandDefinition(id),
-    )
+  const serialized = JSON.stringify(normalized);
+  return expectedDefinitions.some(
+    (definition) => serialized === JSON.stringify(definition),
   );
 }
 

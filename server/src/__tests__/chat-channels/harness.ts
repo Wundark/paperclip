@@ -862,7 +862,7 @@ export function createChatChannelHarness() {
 
   async function configuredDiscordEndpoint(
     fixture: Awaited<ReturnType<typeof seedCompany>>,
-    overrides: Parameters<typeof createService>[2] = {},
+    overrides: { allowUnlinkedPeople?: boolean; requireAtMention?: boolean } & Parameters<typeof createService>[2] = {},
   ) {
     const applicationId = uniqueDiscordApplicationId();
     const context = createService(
@@ -879,6 +879,16 @@ export function createChatChannelHarness() {
       },
       "owner-user",
     );
+    if (overrides.allowUnlinkedPeople !== false || overrides.requireAtMention !== true) {
+      await context.service.update(
+        endpoint.id,
+        {
+          ...(overrides.allowUnlinkedPeople !== false ? { allowUnlinkedPeople: true } : {}),
+          ...(overrides.requireAtMention !== true ? { requireAtMention: false } : {}),
+        },
+        "owner-user",
+      );
+    }
     await context.service.configure(
       endpoint.id,
       {

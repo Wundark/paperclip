@@ -133,6 +133,18 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
             if (!endpoint.providerAccountId || !endpoint.botExternalId || runtimeGeneration(endpoint.setup) < 1) {
               throw conflict("Verify the Speko connection before finishing setup");
             }
+          } else if (endpoint.provider === "discord") {
+            if (!endpoint.providerAccountId || !endpoint.botExternalId || runtimeGeneration(endpoint.setup) < 1) {
+              throw conflict("Verify the Discord connection before finishing setup");
+            }
+            const allowUnlinkedOrReconnectedDiscord =
+              endpoint.allowUnlinkedPeople || endpoint.activatedAt !== null;
+            if (!allowUnlinkedOrReconnectedDiscord) {
+              const linked = await findAuthorizedIdentityLink(endpoint, finishOptions!.optionalSlackTestForUser);
+              if (!linked) {
+                throw forbidden("Connect your Discord account before finishing setup");
+              }
+            }
           } else {
             if (!["slack", "github", "telegram", "microsoft-teams"].includes(endpoint.provider) || !endpoint.setup.webhookVerifiedAt || !endpoint.providerAccountId) {
               throw conflict("Verify the connection before finishing setup");
@@ -330,11 +342,14 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
               )).limit(1).then((rows) => rows[0]);
               const allowReconnectedTelegramAdmin =
                 endpoint.provider === "telegram" && endpoint.activatedAt !== null;
+              const allowUnlinkedOrReconnectedDiscord =
+                endpoint.provider === "discord" &&
+                (endpoint.allowUnlinkedPeople || endpoint.activatedAt !== null);
               if (linked) {
                 if (!(await lockCurrentPrincipalAuthorization(tx, endpoint, linked.principalId)).allowed) {
                   throw forbidden("Your connected account is no longer authorized");
                 }
-              } else if (!allowReconnectedTelegramAdmin) {
+              } else if (!allowReconnectedTelegramAdmin && !allowUnlinkedOrReconnectedDiscord) {
                 throw forbidden("Your connected account is no longer authorized");
               }
             }
