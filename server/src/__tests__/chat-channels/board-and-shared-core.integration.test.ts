@@ -34,7 +34,7 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
   beforeAll(() => { db = h.db; });
   const gh = createGitHubHarness(h);
   const rf = createRetryFixtures(h, gh);
-  const { companyPrefixAttempts, freshCompanyPrefix, seedCompany, readChatDeliveriesByEndpointId, readChatDeliveriesById, readChatPublicationsByEndpointId, readChatPublicationsById, readChatConversationsById, readChatPublicationsByCommentId, readHeartbeatRunsByCompanyId, readAgentWakeupRequestsById, createService, retirePublicationFixture, chatWakeContext, qualifySetupRoundTrip, configuredSlackEndpoint, configuredTeamsEndpoint, configuredTelegramEndpoint, deliverMessage } = h;
+  const { companyPrefixAttempts, freshCompanyPrefix, seedCompany, readChatDeliveriesByEndpointId, readChatDeliveriesById, readChatPublicationsByEndpointId, readChatPublicationsById, readChatConversationsById, readChatPublicationsByCommentId, readHeartbeatRunsByCompanyId, readAgentWakeupRequestsById, createService, retirePublicationFixture, chatWakeContext, qualifySetupRoundTrip, configuredSlackEndpoint, configuredTeamsEndpoint, configuredTelegramEndpoint, deliverMessage, linkLifecycleFixtureActor } = h;
   const { configuredGitHubEndpoint } = gh;
   const { busyChatRetryHttpFixture, safeNativeProgressFixture, committedChatResponseRecoveryFixture, deferredChatQueueFixture } = rf;
 
@@ -1169,11 +1169,22 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
               : "U-SAFE-PROGRESS",
           );
           await context.service.test(context.endpoint.id);
+          if (provider === "discord") {
+            await linkLifecycleFixtureActor({
+              companyId: context.endpoint.companyId,
+              endpointId: context.endpoint.id,
+              externalId: "U-SAFE-PROGRESS",
+            });
+          }
           context.providerRuntime.posts.length = 0;
           const marker = "\n```\nEND-OF-COMPLETE-DOCUMENT";
           const body =
             "```txt\n" + "x".repeat(100_000 - marker.length - 7) + marker;
           expect(body.length).toBe(100_000);
+          const expectedBody =
+            provider === "discord"
+              ? `**Owner User (via Paperclip)**\n\n${body}`
+              : body;
           const publication = await context.service.publishBoardMessage(
             context.endpoint.id,
             context.conversation.id,
@@ -1186,7 +1197,7 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
           const rows = await orderedBatch(publication.commentId!);
           expect(rows).toHaveLength(1);
           expect(rows[0]!.state).toBe("published");
-          expect(rows[0]!.payload.text).toBe(body);
+          expect(rows[0]!.payload.text).toBe(expectedBody);
           expect(rows[0]!.payload.transportPart?.mode).toBe(
             `${provider}_markdown_attachment`,
           );
@@ -1196,7 +1207,7 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
             provider === "discord" ? post.files?.[0] : post.attachments?.[0]
           ) as { data: Buffer };
           expect(Buffer.isBuffer(upload.data)).toBe(true);
-          expect(upload.data.equals(Buffer.from(body))).toBe(true);
+          expect(upload.data.equals(Buffer.from(expectedBody))).toBe(true);
           await context.service.processPendingPublications();
           expect(context.providerRuntime.posts).toHaveLength(1);
         } finally {
