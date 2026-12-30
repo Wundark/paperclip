@@ -178,7 +178,11 @@ describeEmbeddedPostgres("chat channels: telegram agent task tools", () => {
         providerEventId: "701",
         deduplicationKey: `tg-701-${randomUUID()}`,
         eventKind: "message",
-        normalizedEvent: {},
+        normalizedEvent: {
+          message: {
+            text: "Please check the deployment logs for release v2",
+          },
+        },
       },
     ]);
 
@@ -256,23 +260,6 @@ describeEmbeddedPostgres("chat channels: telegram agent task tools", () => {
   it("lists chats, reads public group history & search, enforces 1:1 DM isolation, and allows reading disabled groups while blocking writes", async () => {
     const f = await seedTelegramFixture();
     try {
-      const chatsRes = await executeTelegramTool(
-        f.db,
-        f.binding(),
-        "telegram_chats",
-        {},
-      );
-      expect(
-        (chatsRes.chats as Array<{ chatId: string }>).map((c) => c.chatId),
-      ).toEqual(
-        expect.arrayContaining([
-          f.requesterTelegramId,
-          f.allowedGroupId,
-          f.disabledGroupId,
-          f.publicGroupId,
-        ]),
-      );
-
       const fetchImpl = mockTelegramFetch((method, body) => {
         if (method === "getChat") {
           return okJson({
@@ -291,6 +278,24 @@ describeEmbeddedPostgres("chat channels: telegram agent task tools", () => {
         }
         return okJson(true);
       });
+
+      const chatsRes = await executeTelegramTool(
+        f.db,
+        f.binding(),
+        "telegram_chats",
+        {},
+        fetchImpl,
+      );
+      expect(
+        (chatsRes.chats as Array<{ chatId: string }>).map((c) => c.chatId),
+      ).toEqual(
+        expect.arrayContaining([
+          f.requesterTelegramId,
+          f.allowedGroupId,
+          f.disabledGroupId,
+          f.publicGroupId,
+        ]),
+      );
 
       const historyRes = await executeTelegramTool(
         f.db,
@@ -466,7 +471,21 @@ describeEmbeddedPostgres("chat channels: telegram agent task tools", () => {
 
       let sendCount = 0;
       const postKey = randomUUID();
-      const sendFetch = mockTelegramFetch((method) => {
+      const sendFetch = mockTelegramFetch((method, body) => {
+        if (method === "getChat") {
+          return okJson({
+            id: Number(body.chat_id),
+            type: "supergroup",
+            title: "Allowed Group",
+            username: "paperclip_allowed",
+          });
+        }
+        if (method === "getChatMember") {
+          return okJson({
+            status: "member",
+            user: { id: Number(body.user_id), first_name: "Member" },
+          });
+        }
         if (method === "sendMessage") {
           sendCount += 1;
           return okJson({ message_id: 500 + sendCount });
@@ -546,8 +565,23 @@ describeEmbeddedPostgres("chat channels: telegram agent task tools", () => {
       ).rejects.toThrow(/authored by this Telegram bot/i);
 
       // Mid-flight transport error marks receipt uncertain
-      const failingFetch = (() =>
-        Promise.reject(new Error("socket hang up"))) as unknown as typeof fetch;
+      const failingFetch = mockTelegramFetch((method, body) => {
+        if (method === "getChat") {
+          return okJson({
+            id: Number(body.chat_id),
+            type: "supergroup",
+            title: "Allowed Group",
+            username: "paperclip_allowed",
+          });
+        }
+        if (method === "getChatMember") {
+          return okJson({
+            status: "member",
+            user: { id: Number(body.user_id), first_name: "Member" },
+          });
+        }
+        return Promise.reject(new Error("socket hang up")) as unknown as Response;
+      });
       const uncertainRes = await executeTelegramTool(
         f.db,
         f.binding(),
@@ -570,8 +604,22 @@ describeEmbeddedPostgres("chat channels: telegram agent task tools", () => {
       expect(deliveryCheck.deliveryState).toBe("uncertain");
 
       // HTTP 429 parses parameters.retry_after
-      const rateLimitFetch = mockTelegramFetch(() =>
-        new Response(
+      const rateLimitFetch = mockTelegramFetch((method, body) => {
+        if (method === "getChat") {
+          return okJson({
+            id: Number(body.chat_id),
+            type: "supergroup",
+            title: "Allowed Group",
+            username: "paperclip_allowed",
+          });
+        }
+        if (method === "getChatMember") {
+          return okJson({
+            status: "member",
+            user: { id: Number(body.user_id), first_name: "Member" },
+          });
+        }
+        return new Response(
           JSON.stringify({
             ok: false,
             error_code: 429,
@@ -579,8 +627,8 @@ describeEmbeddedPostgres("chat channels: telegram agent task tools", () => {
             parameters: { retry_after: 12 },
           }),
           { status: 429, headers: { "content-type": "application/json" } },
-        ),
-      );
+        );
+      });
       await expect(
         executeTelegramTool(
           f.db,

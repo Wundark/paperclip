@@ -109,10 +109,20 @@ export async function executeTelegramTool(
     );
   }
   const args = parsed.data as Record<string, unknown>;
+  if (
+    typeof args.endpointId === "string" &&
+    binding.endpointId &&
+    args.endpointId !== binding.endpointId
+  ) {
+    throw forbidden("Telegram connection selector does not match this task", {
+      code: "telegram_endpoint_mismatch",
+    });
+  }
   const effectiveBinding: TelegramTaskBinding = {
     ...binding,
     endpointId:
-      typeof args.endpointId === "string" ? args.endpointId : binding.endpointId,
+      binding.endpointId ||
+      (typeof args.endpointId === "string" ? args.endpointId : undefined),
   };
 
   const authority = await resolveTelegramTaskAuthority(db, effectiveBinding);
@@ -125,6 +135,7 @@ export async function executeTelegramTool(
         db,
         authority,
         args as { cursor?: string; limit?: number },
+        fetchImpl,
       );
     case "telegram_chat_info":
       return executeTelegramChatInfo(
@@ -181,6 +192,7 @@ export async function executeTelegramTool(
         db,
         authority,
         args as { attachmentId: string },
+        fetchImpl,
       );
     default:
       return executeTelegramWriteTool(
@@ -231,10 +243,15 @@ export async function executeGovernedTelegramTool(
   const { createToolGatewayService } = await import("../tool-gateway.js");
   const gateway = createToolGatewayService(db);
   const session = await gateway.createSession(binding);
+  const assigned = await telegramAssignedResource(db, binding);
+  const gatewayToolName =
+    assigned.length === 1
+      ? name
+      : `telegram-bot.${authority.endpoint.id}:${name}`;
   return gateway.executeTool({
     sessionToken: session.token,
     timeoutMs: 120_000,
-    tool: `telegram-bot.${authority.endpoint.id}:${name}`,
+    tool: gatewayToolName,
     parameters: args,
     idempotencyKey:
       typeof args.idempotencyKey === "string" ? args.idempotencyKey : undefined,

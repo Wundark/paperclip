@@ -5380,6 +5380,36 @@ export function createToolGatewayService(
           const details = asRecord(error.details) ?? {};
           throw new ToolGatewayHttpError(error.status, error.message, typeof details.code === "string" ? details.code : "telegram_operation_rejected", details);
         }
+        if (
+          error instanceof Error &&
+          error.name === "TelegramBotApiError"
+        ) {
+          const apiErr = error as Error & {
+            status?: number;
+            errorCode?: number;
+            retryAfterSeconds?: number;
+          };
+          const status =
+            typeof apiErr.status === "number" && apiErr.status >= 400 && apiErr.status < 600
+              ? apiErr.status
+              : typeof apiErr.errorCode === "number" && apiErr.errorCode >= 400 && apiErr.errorCode < 600
+                ? apiErr.errorCode
+                : 502;
+          const code =
+            status === 429
+              ? "telegram_rate_limited"
+              : status === 403
+                ? "telegram_forbidden"
+                : status === 400
+                  ? "telegram_bad_request"
+                  : "telegram_api_error";
+          throw new ToolGatewayHttpError(status, apiErr.message, code, {
+            ...(typeof apiErr.errorCode === "number" ? { errorCode: apiErr.errorCode } : {}),
+            ...(typeof apiErr.retryAfterSeconds === "number"
+              ? { retryAfterSeconds: apiErr.retryAfterSeconds }
+              : {}),
+          });
+        }
         throw error;
       }
     }

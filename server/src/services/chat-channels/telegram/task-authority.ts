@@ -6,6 +6,7 @@ import {
   chatEndpoints,
   chatExternalPrincipals,
   chatIdentityLinks,
+  chatMessageLinks,
   companyMemberships,
   issues,
   type Db,
@@ -106,19 +107,41 @@ export function createTelegramTaskAuthorityRegistration(
       let requesterUserId = runCtx.userId;
 
       if (conversation && runCtx.sourceMessageId) {
-        const [delivery] = await tx
-          .select()
-          .from(chatDeliveries)
+        const [inboundLink] = await tx
+          .select({
+            deliveryId: chatMessageLinks.deliveryId,
+            providerMessageId: chatMessageLinks.providerMessageId,
+          })
+          .from(chatMessageLinks)
           .where(
             and(
-              eq(chatDeliveries.companyId, binding.companyId),
-              eq(chatDeliveries.endpointId, endpoint.id),
-              eq(chatDeliveries.conversationId, conversation.id),
-              eq(chatDeliveries.providerEventId, runCtx.sourceMessageId),
+              eq(chatMessageLinks.companyId, binding.companyId),
+              eq(chatMessageLinks.endpointId, endpoint.id),
+              eq(chatMessageLinks.conversationId, conversation.id),
+              eq(chatMessageLinks.direction, "inbound"),
+              eq(chatMessageLinks.commentId, runCtx.sourceMessageId),
             ),
           )
           .limit(1);
-        if (delivery) {
+
+        let resolvedDeliveryId = inboundLink?.deliveryId ?? null;
+        if (!resolvedDeliveryId) {
+          const [delivery] = await tx
+            .select({ id: chatDeliveries.id })
+            .from(chatDeliveries)
+            .where(
+              and(
+                eq(chatDeliveries.companyId, binding.companyId),
+                eq(chatDeliveries.endpointId, endpoint.id),
+                eq(chatDeliveries.conversationId, conversation.id),
+                eq(chatDeliveries.providerEventId, runCtx.sourceMessageId),
+              ),
+            )
+            .limit(1);
+          resolvedDeliveryId = delivery?.id ?? null;
+        }
+
+        if (resolvedDeliveryId) {
           const [wakeAction] = await tx
             .select()
             .from(chatActions)
@@ -126,7 +149,7 @@ export function createTelegramTaskAuthorityRegistration(
               and(
                 eq(chatActions.companyId, binding.companyId),
                 eq(chatActions.endpointId, endpoint.id),
-                eq(chatActions.deliveryId, delivery.id),
+                eq(chatActions.deliveryId, resolvedDeliveryId),
               ),
             )
             .limit(1);
@@ -139,7 +162,7 @@ export function createTelegramTaskAuthorityRegistration(
               );
             }
           }
-          deliveryId = delivery.id;
+          deliveryId = resolvedDeliveryId;
         }
       }
 
@@ -162,11 +185,20 @@ export function createTelegramTaskAuthorityRegistration(
             eq(chatExternalPrincipals.id, chatIdentityLinks.principalId),
             eq(chatExternalPrincipals.companyId, binding.companyId),
             eq(chatExternalPrincipals.provider, "telegram"),
+            ...(endpoint.providerAccountId
+              ? [
+                  eq(
+                    chatExternalPrincipals.providerAccountId,
+                    endpoint.providerAccountId,
+                  ),
+                ]
+              : []),
           ),
         )
         .where(
           and(
             eq(chatIdentityLinks.companyId, binding.companyId),
+            eq(chatIdentityLinks.endpointId, endpoint.id),
             eq(chatIdentityLinks.paperclipUserId, requesterUserId),
             eq(chatIdentityLinks.status, "linked"),
           ),
@@ -225,7 +257,7 @@ export function createTelegramTaskAuthorityRegistration(
         credentialHash = createHash("sha256").update(botToken).digest("hex");
       }
 
-      const workMode = binding.workMode ?? "standard";
+      const workMode = issue.workMode ?? binding.workMode ?? "standard";
       const revision = computeTelegramAuthorityRevision({
         endpointId: endpoint.id,
         botUserId,

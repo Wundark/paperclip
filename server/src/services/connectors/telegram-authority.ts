@@ -183,6 +183,22 @@ export async function telegramEndpointCandidates(
   if (cached) return cached;
 
   const query = (async () => {
+    const rows = await db
+      .select({ id: chatEndpoints.id, connectionId: chatEndpoints.connectionId })
+      .from(chatEndpoints)
+      .where(
+        and(
+          eq(chatEndpoints.companyId, companyId),
+          eq(chatEndpoints.provider, "telegram"),
+          eq(chatEndpoints.assignedAgentId, agentId),
+          eq(chatEndpoints.status, "active"),
+          ...(connectionIds && connectionIds.size > 0
+            ? [inArray(chatEndpoints.connectionId, [...connectionIds])]
+            : []),
+        ),
+      );
+    if (rows.length <= 1) return rows;
+
     const [run] = await db
       .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
       .from(heartbeatRuns)
@@ -211,38 +227,8 @@ export async function telegramEndpointCandidates(
         : null;
 
     if (sourceProvider === "telegram" && sourceEndpointId) {
-      const rows = await db
-        .select({ id: chatEndpoints.id, connectionId: chatEndpoints.connectionId })
-        .from(chatEndpoints)
-        .where(
-          and(
-            eq(chatEndpoints.companyId, companyId),
-            eq(chatEndpoints.id, sourceEndpointId),
-            eq(chatEndpoints.provider, "telegram"),
-            eq(chatEndpoints.assignedAgentId, agentId),
-            eq(chatEndpoints.status, "active"),
-            ...(connectionIds && connectionIds.size > 0
-              ? [inArray(chatEndpoints.connectionId, [...connectionIds])]
-              : []),
-          ),
-        );
-      return rows;
+      return rows.filter((r) => r.id === sourceEndpointId);
     }
-
-    const rows = await db
-      .select({ id: chatEndpoints.id, connectionId: chatEndpoints.connectionId })
-      .from(chatEndpoints)
-      .where(
-        and(
-          eq(chatEndpoints.companyId, companyId),
-          eq(chatEndpoints.provider, "telegram"),
-          eq(chatEndpoints.assignedAgentId, agentId),
-          eq(chatEndpoints.status, "active"),
-          ...(connectionIds && connectionIds.size > 0
-            ? [inArray(chatEndpoints.connectionId, [...connectionIds])]
-            : []),
-        ),
-      );
     return rows;
   })();
 

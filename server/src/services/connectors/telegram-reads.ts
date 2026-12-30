@@ -4,18 +4,23 @@ import {
   chatConversations,
   chatDeliveries,
   chatEndpointResources,
+  chatExternalPrincipals,
+  chatMessageLinks,
   chatPublications,
   issueAttachments,
   issueComments,
   type Db,
 } from "@paperclipai/db";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import { forbidden, notFound } from "../../errors.js";
 import { getStorageService } from "../../storage/index.js";
 import type { TelegramTaskAuthority } from "./telegram-authority.js";
 import {
   enforceAndRecordTelegramPrivateSource,
+  normalizeTelegramChatId,
+  normalizeTelegramThreadId,
   telegramBotApiCall,
+  telegramChatIdCandidates,
   verifyTelegramChatMembership,
   type TelegramChatMemberInfo,
 } from "./telegram-access.js";
@@ -76,6 +81,7 @@ export async function executeTelegramChats(
   db: Db,
   authority: TelegramTaskAuthority,
   args: { cursor?: string; limit?: number },
+  fetchImpl: typeof fetch = fetch,
 ) {
   const limit = args.limit ?? 25;
   const offset = args.cursor ? Math.max(0, Number.parseInt(args.cursor, 10) || 0) : 0;
@@ -101,7 +107,7 @@ export async function executeTelegramChats(
       ),
   ]);
 
-  const items = new Map<
+  const candidates = new Map<
     string,
     {
       chatId: string;
@@ -113,7 +119,7 @@ export async function executeTelegramChats(
   >();
 
   // Always include the linked requester's own 1:1 DM.
-  items.set(authority.telegramUserId, {
+  candidates.set(authority.telegramUserId, {
     chatId: authority.telegramUserId,
     title: "Direct Message (linked requester)",
     type: "private",
@@ -122,11 +128,13 @@ export async function executeTelegramChats(
   });
 
   for (const res of resources) {
-    if (res.type === "direct_message" && res.providerResourceId !== authority.telegramUserId) {
+    const normalizedId = normalizeTelegramChatId(res.providerResourceId);
+    if (!normalizedId) continue;
+    if (res.type === "direct_message" && normalizedId !== authority.telegramUserId) {
       continue;
     }
-    items.set(res.providerResourceId, {
-      chatId: res.providerResourceId,
+    candidates.set(normalizedId, {
+      chatId: normalizedId,
       title: res.label ?? null,
       type: res.type,
       writeAllowed:
@@ -138,21 +146,21 @@ export async function executeTelegramChats(
   }
 
   for (const conv of conversations) {
-    if (conv.isDirectMessage && conv.externalConversationId !== authority.telegramUserId) {
+    const normalizedId = normalizeTelegramChatId(conv.externalConversationId);
+    if (!normalizedId) continue;
+    if (conv.isDirectMessage && normalizedId !== authority.telegramUserId) {
       continue;
     }
-    const existing = items.get(conv.externalConversationId);
-    const threadNum =
-      conv.externalThreadId && /^[1-9][0-9]*$/.test(conv.externalThreadId)
-        ? Number(conv.externalThreadId)
-        : null;
+    const existing = candidates.get(normalizedId);
+    const normalizedThread = normalizeTelegramThreadId(conv.externalThreadId);
+    const threadNum = normalizedThread ? Number(normalizedThread) : null;
     if (existing) {
       if (threadNum && !existing.forumTopicIds.includes(threadNum)) {
         existing.forumTopicIds.push(threadNum);
       }
     } else {
-      items.set(conv.externalConversationId, {
-        chatId: conv.externalConversationId,
+      candidates.set(normalizedId, {
+        chatId: normalizedId,
         title: null,
         type: conv.isDirectMessage ? "private" : "group",
         writeAllowed: conv.isDirectMessage
@@ -163,9 +171,29 @@ export async function executeTelegramChats(
     }
   }
 
-  const all = [...items.values()];
-  const slice = all.slice(offset, offset + limit);
-  const nextCursor = offset + limit < all.length ? String(offset + limit) : null;
+  // Verify requester live membership before returning any group metadata.
+  const verified: Array<{
+    chatId: string;
+    title: string | null;
+    type: string;
+    writeAllowed: boolean;
+    forumTopicIds: number[];
+  }> = [];
+  for (const item of candidates.values()) {
+    if (item.chatId === authority.telegramUserId) {
+      verified.push(item);
+      continue;
+    }
+    try {
+      await verifyTelegramChatMembership(authority, item.chatId, fetchImpl);
+      verified.push(item);
+    } catch {
+      // Omit groups where the requester or bot is not an active member.
+    }
+  }
+
+  const slice = verified.slice(offset, offset + limit);
+  const nextCursor = offset + limit < verified.length ? String(offset + limit) : null;
 
   return {
     chats: slice,
@@ -194,7 +222,10 @@ export async function executeTelegramChatInfo(
       and(
         eq(chatEndpointResources.companyId, authority.endpoint.companyId),
         eq(chatEndpointResources.endpointId, authority.endpoint.id),
-        eq(chatEndpointResources.providerResourceId, args.chatId),
+        inArray(
+          chatEndpointResources.providerResourceId,
+          telegramChatIdCandidates(args.chatId),
+        ),
       ),
     )
     .limit(1);
@@ -311,100 +342,199 @@ async function loadAdmittedMessages(
   db: Db,
   authority: TelegramTaskAuthority,
   chatId: string,
-  opts?: { messageThreadId?: number; oldest?: string; latest?: string },
+  opts?: { messageThreadId?: number; oldest?: string; latest?: string; scanLimit?: number },
 ): Promise<AdmittedMessage[]> {
+  const normalizedChatId = normalizeTelegramChatId(chatId);
+  const chatCandidates = telegramChatIdCandidates(chatId);
+  if (chatCandidates.length === 0) return [];
+
   const convs = await db
-    .select()
+    .select({
+      id: chatConversations.id,
+      externalThreadId: chatConversations.externalThreadId,
+    })
     .from(chatConversations)
     .where(
       and(
         eq(chatConversations.companyId, authority.endpoint.companyId),
         eq(chatConversations.endpointId, authority.endpoint.id),
-        eq(chatConversations.externalConversationId, chatId),
+        inArray(chatConversations.externalConversationId, chatCandidates),
       ),
     );
-  const filteredConvs = opts?.messageThreadId
-    ? convs.filter((c) => c.externalThreadId === String(opts.messageThreadId))
+  const targetThread = normalizeTelegramThreadId(opts?.messageThreadId);
+  const filteredConvs = targetThread
+    ? convs.filter((c) => normalizeTelegramThreadId(c.externalThreadId) === targetThread)
     : convs;
   if (filteredConvs.length === 0) return [];
 
   const convIds = filteredConvs.map((c) => c.id);
+  const convIdCsv = convIds.join(",");
   const convById = new Map(filteredConvs.map((c) => [c.id, c]));
+  const scanLimit = Math.min(Math.max(opts?.scanLimit ?? 100, 1), 250);
+  const oldestDate = opts?.oldest ? new Date(opts.oldest) : null;
+  const latestDate = opts?.latest ? new Date(opts.latest) : null;
 
   const [deliveries, publications] = await Promise.all([
     db
-      .select()
+      .select({
+        id: chatDeliveries.id,
+        conversationId: chatDeliveries.conversationId,
+        providerEventId: chatDeliveries.providerEventId,
+        principalId: chatDeliveries.principalId,
+        normalizedEvent: chatDeliveries.normalizedEvent,
+        createdAt: chatDeliveries.createdAt,
+      })
       .from(chatDeliveries)
       .where(
         and(
           eq(chatDeliveries.companyId, authority.endpoint.companyId),
           eq(chatDeliveries.endpointId, authority.endpoint.id),
-          inArray(chatDeliveries.conversationId, convIds),
+          sql`${chatDeliveries.conversationId} = any(string_to_array(${convIdCsv}, ',')::uuid[])`,
+          ...(oldestDate && !Number.isNaN(oldestDate.getTime())
+            ? [gte(chatDeliveries.createdAt, oldestDate)]
+            : []),
+          ...(latestDate && !Number.isNaN(latestDate.getTime())
+            ? [lte(chatDeliveries.createdAt, latestDate)]
+            : []),
         ),
       )
-      .orderBy(desc(chatDeliveries.createdAt)),
+      .orderBy(desc(chatDeliveries.createdAt))
+      .limit(scanLimit),
     db
-      .select()
+      .select({
+        id: chatPublications.id,
+        conversationId: chatPublications.conversationId,
+        commentId: chatPublications.commentId,
+        providerMessageId: chatPublications.providerMessageId,
+        payload: chatPublications.payload,
+        publishedAt: chatPublications.publishedAt,
+        createdAt: chatPublications.createdAt,
+      })
       .from(chatPublications)
       .where(
         and(
           eq(chatPublications.companyId, authority.endpoint.companyId),
           eq(chatPublications.endpointId, authority.endpoint.id),
-          inArray(chatPublications.conversationId, convIds),
+          sql`${chatPublications.conversationId} = any(string_to_array(${convIdCsv}, ',')::uuid[])`,
           eq(chatPublications.state, "published"),
+          ...(oldestDate && !Number.isNaN(oldestDate.getTime())
+            ? [gte(chatPublications.createdAt, oldestDate)]
+            : []),
+          ...(latestDate && !Number.isNaN(latestDate.getTime())
+            ? [lte(chatPublications.createdAt, latestDate)]
+            : []),
         ),
       )
-      .orderBy(desc(chatPublications.createdAt)),
+      .orderBy(desc(chatPublications.createdAt))
+      .limit(scanLimit),
   ]);
 
-  const issueIds = [
-    ...new Set(
-      filteredConvs
-        .map((c) => c.issueId)
+  const deliveryIds = deliveries.map((d) => d.id);
+  const principalIds = Array.from(
+    new Set(
+      deliveries
+        .map((d) => d.principalId)
         .filter((id): id is string => Boolean(id)),
     ),
-  ];
+  );
 
+  const [inboundLinks, principals] = await Promise.all([
+    deliveryIds.length > 0
+      ? db
+          .select({
+            deliveryId: chatMessageLinks.deliveryId,
+            commentId: chatMessageLinks.commentId,
+          })
+          .from(chatMessageLinks)
+          .where(
+            and(
+              eq(chatMessageLinks.companyId, authority.endpoint.companyId),
+              eq(chatMessageLinks.endpointId, authority.endpoint.id),
+              eq(chatMessageLinks.direction, "inbound"),
+              sql`${chatMessageLinks.deliveryId} = any(string_to_array(${deliveryIds.join(",")}, ',')::uuid[])`,
+            ),
+          )
+      : Promise.resolve([]),
+    principalIds.length > 0
+      ? db
+          .select({
+            id: chatExternalPrincipals.id,
+            externalId: chatExternalPrincipals.externalId,
+          })
+          .from(chatExternalPrincipals)
+          .where(
+            and(
+              eq(chatExternalPrincipals.companyId, authority.endpoint.companyId),
+              sql`${chatExternalPrincipals.id} = any(string_to_array(${principalIds.join(",")}, ',')::uuid[])`,
+            ),
+          )
+      : Promise.resolve([]),
+  ]);
+
+  const principalExternalById = new Map(
+    principals.map((p) => [p.id, p.externalId]),
+  );
+  const commentIdByDeliveryId = new Map<string, string>();
+  for (const link of inboundLinks) {
+    if (link.deliveryId && link.commentId) {
+      commentIdByDeliveryId.set(link.deliveryId, link.commentId);
+    }
+  }
+
+  const neededCommentIds = Array.from(
+    new Set([
+      ...commentIdByDeliveryId.values(),
+      ...publications
+        .map((p) => p.commentId)
+        .filter((id): id is string => Boolean(id)),
+    ]),
+  );
   const comments =
-    issueIds.length > 0
+    neededCommentIds.length > 0
       ? await db
-          .select()
+          .select({
+            id: issueComments.id,
+            body: issueComments.body,
+          })
           .from(issueComments)
           .where(
             and(
               eq(issueComments.companyId, authority.endpoint.companyId),
-              inArray(issueComments.issueId, issueIds),
+              sql`${issueComments.id} = any(string_to_array(${neededCommentIds.join(",")}, ',')::uuid[])`,
             ),
           )
       : [];
-  const commentById = new Map(comments.map((c) => [c.id, c]));
-  const commentsByIssueId = new Map<string, Array<(typeof comments)[number]>>();
-  for (const c of comments) {
-    const list = commentsByIssueId.get(c.issueId) ?? [];
-    list.push(c);
-    commentsByIssueId.set(c.issueId, list);
-  }
+  const commentById = new Map(comments.map((c) => [c.id, c.body]));
 
   const messages: AdmittedMessage[] = [];
   for (const d of deliveries) {
     const conv = d.conversationId ? convById.get(d.conversationId) : undefined;
-    const issueCommentList = conv?.issueId
-      ? commentsByIssueId.get(conv.issueId) ?? []
-      : [];
-    const matchedComment = issueCommentList[0];
-    const text = matchedComment?.body || "";
-    if (!text) continue;
-    const threadId =
-      conv?.externalThreadId && /^[1-9][0-9]*$/.test(conv.externalThreadId)
-        ? Number(conv.externalThreadId)
+    const eventObj =
+      d.normalizedEvent && typeof d.normalizedEvent === "object"
+        ? (d.normalizedEvent as Record<string, unknown>)
         : null;
+    const eventMessage =
+      eventObj?.message && typeof eventObj.message === "object"
+        ? (eventObj.message as Record<string, unknown>)
+        : null;
+    const linkedCommentId = commentIdByDeliveryId.get(d.id);
+    const text =
+      (typeof eventMessage?.text === "string" ? eventMessage.text : "") ||
+      (typeof eventMessage?.body === "string" ? eventMessage.body : "") ||
+      (typeof eventObj?.text === "string" ? eventObj.text : "") ||
+      (linkedCommentId ? commentById.get(linkedCommentId) ?? "" : "");
+    if (!text) continue;
+    const normalizedThread = normalizeTelegramThreadId(conv?.externalThreadId);
+    const threadId = normalizedThread ? Number(normalizedThread) : null;
     messages.push({
       id: d.id,
       direction: "inbound",
-      chatId,
+      chatId: normalizedChatId,
       messageThreadId: threadId,
       providerMessageId: d.providerEventId,
-      authorId: d.principalId,
+      authorId: d.principalId
+        ? principalExternalById.get(d.principalId) ?? d.principalId
+        : null,
       text,
       createdAt: d.createdAt.toISOString(),
     });
@@ -414,16 +544,14 @@ async function loadAdmittedMessages(
     const conv = convById.get(p.conversationId);
     const text =
       (typeof p.payload.text === "string" ? p.payload.text : "") ||
-      (p.commentId ? commentById.get(p.commentId)?.body ?? "" : "");
+      (p.commentId ? commentById.get(p.commentId) ?? "" : "");
     if (!text) continue;
-    const threadId =
-      conv?.externalThreadId && /^[1-9][0-9]*$/.test(conv.externalThreadId)
-        ? Number(conv.externalThreadId)
-        : null;
+    const normalizedThread = normalizeTelegramThreadId(conv?.externalThreadId);
+    const threadId = normalizedThread ? Number(normalizedThread) : null;
     messages.push({
       id: p.id,
       direction: "outbound",
-      chatId,
+      chatId: normalizedChatId,
       messageThreadId: threadId,
       providerMessageId: p.providerMessageId,
       authorId: authority.botUserId,
@@ -432,17 +560,7 @@ async function loadAdmittedMessages(
     });
   }
 
-  const oldestMs = opts?.oldest ? Date.parse(opts.oldest) : null;
-  const latestMs = opts?.latest ? Date.parse(opts.latest) : null;
-
-  return messages
-    .filter((m) => {
-      const ts = Date.parse(m.createdAt);
-      if (oldestMs !== null && ts < oldestMs) return false;
-      if (latestMs !== null && ts > latestMs) return false;
-      return true;
-    })
-    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  return messages.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
 export async function executeTelegramHistory(
@@ -471,6 +589,7 @@ export async function executeTelegramHistory(
     messageThreadId: args.messageThreadId,
     oldest: args.oldest,
     latest: args.latest,
+    scanLimit: offset + limit + 1,
   });
 
   const slice = all.slice(offset, offset + limit);
@@ -545,6 +664,7 @@ export async function executeTelegramFile(
   db: Db,
   authority: TelegramTaskAuthority,
   args: { attachmentId: string },
+  fetchImpl: typeof fetch = fetch,
 ) {
   const [row] = await db
     .select({
@@ -570,6 +690,51 @@ export async function executeTelegramFile(
 
   if (!row) {
     throw notFound("Attachment not found on this task");
+  }
+
+  // Follow issueCommentId back to any inbound Telegram source chat, verify live
+  // membership, and commit private-source taint BEFORE returning file bytes.
+  if (row.attachment.issueCommentId) {
+    const [inboundSource] = await db
+      .select({
+        externalConversationId: chatConversations.externalConversationId,
+      })
+      .from(chatMessageLinks)
+      .innerJoin(
+        chatConversations,
+        and(
+          eq(chatConversations.id, chatMessageLinks.conversationId),
+          eq(chatConversations.companyId, authority.endpoint.companyId),
+        ),
+      )
+      .where(
+        and(
+          eq(chatMessageLinks.companyId, authority.endpoint.companyId),
+          eq(chatMessageLinks.endpointId, authority.endpoint.id),
+          eq(chatMessageLinks.direction, "inbound"),
+          eq(chatMessageLinks.commentId, row.attachment.issueCommentId),
+        ),
+      )
+      .limit(1);
+
+    if (inboundSource) {
+      const sourceChatId = normalizeTelegramChatId(
+        inboundSource.externalConversationId,
+      );
+      if (sourceChatId) {
+        const { isPrivateSource } = await verifyTelegramChatMembership(
+          authority,
+          sourceChatId,
+          fetchImpl,
+        );
+        await enforceAndRecordTelegramPrivateSource(
+          db,
+          authority,
+          sourceChatId,
+          isPrivateSource,
+        );
+      }
+    }
   }
 
   const contentType = row.asset.contentType;

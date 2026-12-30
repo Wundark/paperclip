@@ -6,7 +6,7 @@ import {
   issueAttachments,
   type Db,
 } from "@paperclipai/db";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { conflict, forbidden, notFound, unprocessable } from "../../errors.js";
 import { getStorageService } from "../../storage/index.js";
 import { notifyChatPublicationWork } from "../chat-work-notifications.js";
@@ -17,8 +17,11 @@ import type {
 import {
   assertTelegramWriteDestinationAllowed,
   findTelegramConversationForChat,
+  isTelegramPrivateChatId,
+  normalizeTelegramChatId,
   TelegramBotApiError,
   telegramBotApiCall,
+  verifyTelegramChatMembership,
 } from "./telegram-access.js";
 
 const TELEGRAM_MAX_TEXT_LENGTH = 4096;
@@ -52,7 +55,15 @@ async function assertBotAuthoredMessage(
   chatId: string,
   messageId: number,
 ): Promise<void> {
+  const normalizedChatId = normalizeTelegramChatId(chatId);
   const msgIdStr = String(messageId);
+  const providerMessageIds = Array.from(
+    new Set([
+      msgIdStr,
+      `${normalizedChatId}:${msgIdStr}`,
+      `telegram:${normalizedChatId}:${msgIdStr}`,
+    ]),
+  );
   const [link] = await db
     .select({ id: chatMessageLinks.id })
     .from(chatMessageLinks)
@@ -60,7 +71,7 @@ async function assertBotAuthoredMessage(
       and(
         eq(chatMessageLinks.companyId, authority.endpoint.companyId),
         eq(chatMessageLinks.endpointId, authority.endpoint.id),
-        eq(chatMessageLinks.providerMessageId, msgIdStr),
+        inArray(chatMessageLinks.providerMessageId, providerMessageIds),
         eq(chatMessageLinks.direction, "outbound"),
       ),
     )
@@ -76,9 +87,9 @@ async function assertBotAuthoredMessage(
         eq(chatActions.endpointId, authority.endpoint.id),
         eq(chatActions.kind, "telegram_tool_write"),
         eq(chatActions.status, "processed"),
-        sql`${chatActions.payload}->>'name' = 'telegram_post_message'`,
-        sql`${chatActions.payload}->>'targetChatId' = ${chatId}`,
-        sql`${chatActions.result}->>'messageId' = ${msgIdStr}`,
+        sql`${chatActions.payload}->>'name' in ('telegram_post_message', 'telegram_upload_file')`,
+        sql`split_part(regexp_replace(coalesce(${chatActions.payload}->>'targetChatId', ''), '^telegram:', ''), ':', 1) = ${normalizedChatId}`,
+        sql`(${chatActions.result}->>'messageId' = ${msgIdStr} or coalesce(${chatActions.result}->'messageIds', '[]'::jsonb) @> ${JSON.stringify([msgIdStr])}::jsonb)`,
       ),
     )
     .limit(1);
@@ -182,6 +193,9 @@ export async function executeTelegramWriteTool(
     }
   } else {
     await assertTelegramWriteDestinationAllowed(db, authority, targetChatId);
+    if (!isTelegramPrivateChatId(targetChatId)) {
+      await verifyTelegramChatMembership(authority, targetChatId, fetchImpl);
+    }
   }
 
   if (
@@ -241,6 +255,15 @@ export async function executeTelegramWriteTool(
     actionId = inserted.id;
   }
 
+  const priorSentMessageIds: number[] = Array.isArray(
+    existing?.result?.sentMessageIds,
+  )
+    ? (existing.result.sentMessageIds as unknown[])
+        .map((id) => Number(id))
+        .filter((id) => Number.isFinite(id))
+    : [];
+  const sentIds: number[] = [...priorSentMessageIds];
+
   try {
     let resultData: Record<string, unknown>;
 
@@ -256,8 +279,7 @@ export async function executeTelegramWriteTool(
 
       case "telegram_post_message": {
         const chunks = splitTelegramText(String(args.text));
-        const sentIds: number[] = [];
-        for (let i = 0; i < chunks.length; i++) {
+        for (let i = sentIds.length; i < chunks.length; i++) {
           const sent = await telegramBotApiCall<{ message_id: number }>(
             authority.botToken,
             "sendMessage",
@@ -527,6 +549,7 @@ export async function executeTelegramWriteTool(
             retryAfterSeconds,
             retryAt,
             error: err.message,
+            ...(sentIds.length > 0 ? { sentMessageIds: sentIds } : {}),
           },
           updatedAt: new Date(),
         })

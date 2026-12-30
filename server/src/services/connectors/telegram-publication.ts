@@ -28,8 +28,10 @@ function matchingTelegramSend(publication: PublicationMatch) {
       and coalesce(${p.payload}->>'progressState', '') = ''
       and (case when jsonb_typeof(${p.payload}->'attachmentIds') = 'array'
         then jsonb_array_length(${p.payload}->'attachmentIds') else 0 end) = 0
-      and send.payload->>'targetChatId' = conversation.external_conversation_id
-      and coalesce(send.payload->>'targetThreadId', '') = coalesce(conversation.external_thread_id, '')
+      and split_part(regexp_replace(coalesce(send.payload->>'targetChatId', ''), '^telegram:', ''), ':', 1)
+        = split_part(regexp_replace(coalesce(conversation.external_conversation_id, ''), '^telegram:', ''), ':', 1)
+      and coalesce(nullif(regexp_replace(coalesce(send.payload->>'targetThreadId', ''), '^.*:', ''), ''), '')
+        = coalesce(nullif(regexp_replace(coalesce(conversation.external_thread_id, ''), '^.*:', ''), ''), '')
       and btrim(send.payload->'args'->>'text', ${trimCharacters}) = btrim(${p.payload}->>'text', ${trimCharacters})`;
 }
 

@@ -4,7 +4,7 @@ import {
   chatEndpointResources,
   type Db,
 } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { conflict, forbidden, unprocessable } from "../../errors.js";
 import type { TelegramTaskAuthority } from "./telegram-authority.js";
 
@@ -154,8 +154,42 @@ function isActiveMember(member: TelegramChatMemberInfo | null | undefined): bool
   return false;
 }
 
+export function normalizeTelegramChatId(raw: string | null | undefined): string {
+  if (!raw) return "";
+  let value = raw.trim();
+  if (value.startsWith("telegram:")) {
+    value = value.slice("telegram:".length);
+  }
+  const colonIndex = value.indexOf(":");
+  if (colonIndex !== -1) {
+    value = value.slice(0, colonIndex);
+  }
+  return value.trim();
+}
+
+export function normalizeTelegramThreadId(
+  raw: string | number | null | undefined,
+): string | null {
+  if (raw === null || raw === undefined) return null;
+  const value = String(raw).trim();
+  if (!value) return null;
+  if (value.includes(":")) {
+    const parts = value.split(":");
+    const last = parts[parts.length - 1]?.trim();
+    return last && /^\d+$/.test(last) ? last : null;
+  }
+  return /^\d+$/.test(value) ? value : null;
+}
+
+export function telegramChatIdCandidates(chatId: string): string[] {
+  const normalized = normalizeTelegramChatId(chatId);
+  if (!normalized) return [];
+  return Array.from(new Set([normalized, `telegram:${normalized}`]));
+}
+
 export function isTelegramPrivateChatId(chatId: string): boolean {
-  return !chatId.startsWith("-");
+  const normalized = normalizeTelegramChatId(chatId);
+  return normalized.length > 0 && !normalized.startsWith("-");
 }
 
 export function isTelegramChatPrivateSource(chat: Pick<TelegramChatInfo, "type" | "username">): boolean {
@@ -261,11 +295,16 @@ export async function enforceAndRecordTelegramPrivateSource(
 ): Promise<void> {
   if (!isPrivateSource) return;
 
+  const normalizedChatId = normalizeTelegramChatId(chatId);
+  const originatingChatId = normalizeTelegramChatId(
+    authority.conversation?.externalConversationId,
+  );
+
   // Refuse cross-chat private reads from a shared group-origin task.
   if (
     authority.conversation &&
     !authority.conversation.isDirectMessage &&
-    authority.conversation.externalConversationId !== chatId
+    originatingChatId !== normalizedChatId
   ) {
     throw forbidden(
       "Cross-chat private reads are forbidden from a shared Telegram group task. Move to a 1:1 DM with the bot for private research.",
@@ -273,7 +312,7 @@ export async function enforceAndRecordTelegramPrivateSource(
     );
   }
 
-  const providerActionId = `telegram-private:${authority.issueId}:${chatId}:${authority.telegramUserId}`;
+  const providerActionId = `telegram-private:${authority.issueId}:${normalizedChatId}:${authority.telegramUserId}`;
   await db
     .insert(chatActions)
     .values({
@@ -286,7 +325,7 @@ export async function enforceAndRecordTelegramPrivateSource(
       status: "processed",
       payload: {
         issueId: authority.issueId,
-        chatId,
+        chatId: normalizedChatId,
         requesterId: authority.telegramUserId,
       },
       result: null,
@@ -328,29 +367,40 @@ export async function telegramPublicationAllowed(
   );
   if (issueMarkers.length === 0) return true;
 
+  const normalizedTarget = normalizeTelegramChatId(targetChatId);
+  const normalizedRequester = requesterTelegramUserId
+    ? normalizeTelegramChatId(requesterTelegramUserId)
+    : null;
+
   const sourceChatIds = new Set(
     issueMarkers
-      .map((m) => (typeof m.payload.chatId === "string" ? m.payload.chatId : ""))
+      .map((m) =>
+        typeof m.payload.chatId === "string"
+          ? normalizeTelegramChatId(m.payload.chatId)
+          : "",
+      )
       .filter(Boolean),
   );
   const requesterIds = new Set(
     issueMarkers
       .map((m) =>
-        typeof m.payload.requesterId === "string" ? m.payload.requesterId : "",
+        typeof m.payload.requesterId === "string"
+          ? normalizeTelegramChatId(m.payload.requesterId)
+          : "",
       )
       .filter(Boolean),
   );
 
   // Target is the linked requester's 1:1 DM.
-  if (requesterTelegramUserId && targetChatId === requesterTelegramUserId) {
+  if (normalizedRequester && normalizedTarget === normalizedRequester) {
     return true;
   }
-  if (requesterIds.size === 1 && requesterIds.has(targetChatId)) {
+  if (requesterIds.size === 1 && requesterIds.has(normalizedTarget)) {
     return true;
   }
 
   // Target is the exact single tainted source chat.
-  if (sourceChatIds.size === 1 && sourceChatIds.has(targetChatId)) {
+  if (sourceChatIds.size === 1 && sourceChatIds.has(normalizedTarget)) {
     return true;
   }
 
@@ -410,7 +460,10 @@ export async function assertTelegramWriteDestinationAllowed(
       and(
         eq(chatEndpointResources.companyId, authority.endpoint.companyId),
         eq(chatEndpointResources.endpointId, authority.endpoint.id),
-        eq(chatEndpointResources.providerResourceId, chatId),
+        inArray(
+          chatEndpointResources.providerResourceId,
+          telegramChatIdCandidates(chatId),
+        ),
       ),
     )
     .limit(1);
@@ -429,7 +482,7 @@ export async function findTelegramConversationForChat(
   chatId: string,
   messageThreadId?: number,
 ) {
-  const threadKey = messageThreadId ? String(messageThreadId) : null;
+  const threadKey = normalizeTelegramThreadId(messageThreadId);
   const rows = await db
     .select()
     .from(chatConversations)
@@ -437,11 +490,20 @@ export async function findTelegramConversationForChat(
       and(
         eq(chatConversations.companyId, authority.endpoint.companyId),
         eq(chatConversations.endpointId, authority.endpoint.id),
-        eq(chatConversations.externalConversationId, chatId),
+        inArray(
+          chatConversations.externalConversationId,
+          telegramChatIdCandidates(chatId),
+        ),
       ),
     );
   if (threadKey) {
-    return rows.find((r) => r.externalThreadId === threadKey) ?? rows[0] ?? null;
+    return (
+      rows.find(
+        (r) => normalizeTelegramThreadId(r.externalThreadId) === threadKey,
+      ) ??
+      rows[0] ??
+      null
+    );
   }
   return rows[0] ?? null;
 }
