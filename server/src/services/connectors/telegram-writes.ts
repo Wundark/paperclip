@@ -16,6 +16,7 @@ import type {
 } from "./telegram-authority.js";
 import {
   assertTelegramWriteDestinationAllowed,
+  enforceTelegramAttachmentSourceAccess,
   findTelegramConversationForChat,
   isTelegramPrivateChatId,
   normalizeTelegramChatId,
@@ -352,6 +353,14 @@ export async function executeTelegramWriteTool(
         if (!row) {
           throw notFound("Task attachment not found");
         }
+        // Enforce inbound Telegram source access & private-source taint before uploading.
+        await enforceTelegramAttachmentSourceAccess(
+          db,
+          authority,
+          row.attachment.issueCommentId,
+          fetchImpl,
+        );
+        await assertTelegramWriteDestinationAllowed(db, authority, targetChatId);
         if (row.asset.byteSize > TELEGRAM_MAX_UPLOAD_BYTES) {
           throw unprocessable(
             `Attachment exceeds Telegram Bot API 50 MB upload limit (${row.asset.byteSize} bytes)`,

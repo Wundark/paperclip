@@ -2,9 +2,10 @@ import {
   chatActions,
   chatConversations,
   chatEndpointResources,
+  chatMessageLinks,
   type Db,
 } from "@paperclipai/db";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { conflict, forbidden, unprocessable } from "../../errors.js";
 import type { TelegramTaskAuthority } from "./telegram-authority.js";
 
@@ -345,26 +346,28 @@ export async function enforceAndRecordTelegramPrivateSource(
 export async function telegramPublicationAllowed(
   db: Pick<Db, "select">,
   companyId: string,
-  endpointId: string,
+  _endpointId: string,
   issueId: string,
   targetChatId: string,
   requesterTelegramUserId: string | null,
 ): Promise<boolean> {
-  const markers = await db
-    .select({ payload: chatActions.payload })
+  // Check private-source markers across ALL Telegram endpoints for this task
+  // and filter by issueId in SQL without loading full JSONB payloads.
+  const issueMarkers = await db
+    .select({
+      chatId: sql<string | null>`${chatActions.payload}->>'chatId'`,
+      requesterId: sql<string | null>`${chatActions.payload}->>'requesterId'`,
+    })
     .from(chatActions)
     .where(
       and(
         eq(chatActions.companyId, companyId),
-        eq(chatActions.endpointId, endpointId),
         eq(chatActions.kind, "telegram_private_source"),
         eq(chatActions.status, "processed"),
+        sql`${chatActions.payload}->>'issueId' = ${issueId}`,
       ),
     );
 
-  const issueMarkers = markers.filter(
-    (m) => m.payload && m.payload.issueId === issueId,
-  );
   if (issueMarkers.length === 0) return true;
 
   const normalizedTarget = normalizeTelegramChatId(targetChatId);
@@ -374,18 +377,14 @@ export async function telegramPublicationAllowed(
 
   const sourceChatIds = new Set(
     issueMarkers
-      .map((m) =>
-        typeof m.payload.chatId === "string"
-          ? normalizeTelegramChatId(m.payload.chatId)
-          : "",
-      )
+      .map((m) => (typeof m.chatId === "string" ? normalizeTelegramChatId(m.chatId) : ""))
       .filter(Boolean),
   );
   const requesterIds = new Set(
     issueMarkers
       .map((m) =>
-        typeof m.payload.requesterId === "string"
-          ? normalizeTelegramChatId(m.payload.requesterId)
+        typeof m.requesterId === "string"
+          ? normalizeTelegramChatId(m.requesterId)
           : "",
       )
       .filter(Boolean),
@@ -405,6 +404,58 @@ export async function telegramPublicationAllowed(
   }
 
   return false;
+}
+
+/**
+ * Follows an attachment's `issueCommentId` back to any inbound Telegram source
+ * chat, verifies live membership, and commits private-source taint BEFORE
+ * returning or re-uploading bytes.
+ */
+export async function enforceTelegramAttachmentSourceAccess(
+  db: Db,
+  authority: TelegramTaskAuthority,
+  issueCommentId: string | null | undefined,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  if (!issueCommentId) return;
+  const [inboundSource] = await db
+    .select({
+      externalConversationId: chatConversations.externalConversationId,
+    })
+    .from(chatMessageLinks)
+    .innerJoin(
+      chatConversations,
+      and(
+        eq(chatConversations.id, chatMessageLinks.conversationId),
+        eq(chatConversations.companyId, authority.endpoint.companyId),
+      ),
+    )
+    .where(
+      and(
+        eq(chatMessageLinks.companyId, authority.endpoint.companyId),
+        eq(chatMessageLinks.direction, "inbound"),
+        eq(chatMessageLinks.commentId, issueCommentId),
+      ),
+    )
+    .limit(1);
+
+  if (!inboundSource) return;
+  const sourceChatId = normalizeTelegramChatId(
+    inboundSource.externalConversationId,
+  );
+  if (!sourceChatId) return;
+
+  const { isPrivateSource } = await verifyTelegramChatMembership(
+    authority,
+    sourceChatId,
+    fetchImpl,
+  );
+  await enforceAndRecordTelegramPrivateSource(
+    db,
+    authority,
+    sourceChatId,
+    isPrivateSource,
+  );
 }
 
 /**

@@ -11,12 +11,13 @@ import {
   issueComments,
   type Db,
 } from "@paperclipai/db";
-import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lt, lte, sql } from "drizzle-orm";
 import { forbidden, notFound } from "../../errors.js";
 import { getStorageService } from "../../storage/index.js";
 import type { TelegramTaskAuthority } from "./telegram-authority.js";
 import {
   enforceAndRecordTelegramPrivateSource,
+  enforceTelegramAttachmentSourceAccess,
   normalizeTelegramChatId,
   normalizeTelegramThreadId,
   telegramBotApiCall,
@@ -342,7 +343,13 @@ async function loadAdmittedMessages(
   db: Db,
   authority: TelegramTaskAuthority,
   chatId: string,
-  opts?: { messageThreadId?: number; oldest?: string; latest?: string; scanLimit?: number },
+  opts?: {
+    messageThreadId?: number;
+    oldest?: string;
+    latest?: string;
+    beforeCursor?: string;
+    scanLimit?: number;
+  },
 ): Promise<AdmittedMessage[]> {
   const normalizedChatId = normalizeTelegramChatId(chatId);
   const chatCandidates = telegramChatIdCandidates(chatId);
@@ -365,67 +372,107 @@ async function loadAdmittedMessages(
   const filteredConvs = targetThread
     ? convs.filter((c) => normalizeTelegramThreadId(c.externalThreadId) === targetThread)
     : convs;
-  if (filteredConvs.length === 0) return [];
 
   const convIds = filteredConvs.map((c) => c.id);
   const convIdCsv = convIds.join(",");
   const convById = new Map(filteredConvs.map((c) => [c.id, c]));
-  const scanLimit = Math.min(Math.max(opts?.scanLimit ?? 100, 1), 250);
+  const scanLimit = Math.min(Math.max(opts?.scanLimit ?? 50, 1), 250);
   const oldestDate = opts?.oldest ? new Date(opts.oldest) : null;
   const latestDate = opts?.latest ? new Date(opts.latest) : null;
+  const cursorDate = opts?.beforeCursor ? new Date(opts.beforeCursor) : null;
+  const hasValidCursor = Boolean(cursorDate && !Number.isNaN(cursorDate.getTime()));
 
-  const [deliveries, publications] = await Promise.all([
+  const [deliveries, publications, explicitSends] = await Promise.all([
+    convIds.length > 0
+      ? db
+          .select({
+            id: chatDeliveries.id,
+            conversationId: chatDeliveries.conversationId,
+            providerEventId: chatDeliveries.providerEventId,
+            principalId: chatDeliveries.principalId,
+            normalizedEvent: chatDeliveries.normalizedEvent,
+            createdAt: chatDeliveries.createdAt,
+          })
+          .from(chatDeliveries)
+          .where(
+            and(
+              eq(chatDeliveries.companyId, authority.endpoint.companyId),
+              eq(chatDeliveries.endpointId, authority.endpoint.id),
+              sql`${chatDeliveries.conversationId} = any(string_to_array(${convIdCsv}, ',')::uuid[])`,
+              ...(oldestDate && !Number.isNaN(oldestDate.getTime())
+                ? [gte(chatDeliveries.createdAt, oldestDate)]
+                : []),
+              ...(latestDate && !Number.isNaN(latestDate.getTime())
+                ? [lte(chatDeliveries.createdAt, latestDate)]
+                : []),
+              ...(hasValidCursor ? [lt(chatDeliveries.createdAt, cursorDate!)] : []),
+            ),
+          )
+          .orderBy(desc(chatDeliveries.createdAt))
+          .limit(scanLimit)
+      : Promise.resolve([]),
+    convIds.length > 0
+      ? db
+          .select({
+            id: chatPublications.id,
+            conversationId: chatPublications.conversationId,
+            commentId: chatPublications.commentId,
+            providerMessageId: chatPublications.providerMessageId,
+            payload: chatPublications.payload,
+            publishedAt: chatPublications.publishedAt,
+            createdAt: chatPublications.createdAt,
+          })
+          .from(chatPublications)
+          .where(
+            and(
+              eq(chatPublications.companyId, authority.endpoint.companyId),
+              eq(chatPublications.endpointId, authority.endpoint.id),
+              sql`${chatPublications.conversationId} = any(string_to_array(${convIdCsv}, ',')::uuid[])`,
+              eq(chatPublications.state, "published"),
+              ...(oldestDate && !Number.isNaN(oldestDate.getTime())
+                ? [gte(chatPublications.createdAt, oldestDate)]
+                : []),
+              ...(latestDate && !Number.isNaN(latestDate.getTime())
+                ? [lte(chatPublications.createdAt, latestDate)]
+                : []),
+              ...(hasValidCursor ? [lt(chatPublications.createdAt, cursorDate!)] : []),
+            ),
+          )
+          .orderBy(desc(chatPublications.createdAt))
+          .limit(scanLimit)
+      : Promise.resolve([]),
     db
       .select({
-        id: chatDeliveries.id,
-        conversationId: chatDeliveries.conversationId,
-        providerEventId: chatDeliveries.providerEventId,
-        principalId: chatDeliveries.principalId,
-        normalizedEvent: chatDeliveries.normalizedEvent,
-        createdAt: chatDeliveries.createdAt,
+        id: chatActions.id,
+        text: sql<string | null>`${chatActions.payload}->'args'->>'text'`,
+        targetThreadId: sql<string | null>`${chatActions.payload}->>'targetThreadId'`,
+        messageId: sql<string | null>`${chatActions.result}->>'messageId'`,
+        createdAt: chatActions.createdAt,
       })
-      .from(chatDeliveries)
+      .from(chatActions)
       .where(
         and(
-          eq(chatDeliveries.companyId, authority.endpoint.companyId),
-          eq(chatDeliveries.endpointId, authority.endpoint.id),
-          sql`${chatDeliveries.conversationId} = any(string_to_array(${convIdCsv}, ',')::uuid[])`,
+          eq(chatActions.companyId, authority.endpoint.companyId),
+          eq(chatActions.endpointId, authority.endpoint.id),
+          eq(chatActions.kind, "telegram_tool_write"),
+          eq(chatActions.status, "processed"),
+          sql`${chatActions.payload}->>'name' = 'telegram_post_message'`,
+          sql`split_part(regexp_replace(coalesce(${chatActions.payload}->>'targetChatId', ''), '^telegram:', ''), ':', 1) = ${normalizedChatId}`,
+          ...(targetThread
+            ? [
+                sql`coalesce(nullif(regexp_replace(coalesce(${chatActions.payload}->>'targetThreadId', ''), '^.*:', ''), ''), '') = ${targetThread}`,
+              ]
+            : []),
           ...(oldestDate && !Number.isNaN(oldestDate.getTime())
-            ? [gte(chatDeliveries.createdAt, oldestDate)]
+            ? [gte(chatActions.createdAt, oldestDate)]
             : []),
           ...(latestDate && !Number.isNaN(latestDate.getTime())
-            ? [lte(chatDeliveries.createdAt, latestDate)]
+            ? [lte(chatActions.createdAt, latestDate)]
             : []),
+          ...(hasValidCursor ? [lt(chatActions.createdAt, cursorDate!)] : []),
         ),
       )
-      .orderBy(desc(chatDeliveries.createdAt))
-      .limit(scanLimit),
-    db
-      .select({
-        id: chatPublications.id,
-        conversationId: chatPublications.conversationId,
-        commentId: chatPublications.commentId,
-        providerMessageId: chatPublications.providerMessageId,
-        payload: chatPublications.payload,
-        publishedAt: chatPublications.publishedAt,
-        createdAt: chatPublications.createdAt,
-      })
-      .from(chatPublications)
-      .where(
-        and(
-          eq(chatPublications.companyId, authority.endpoint.companyId),
-          eq(chatPublications.endpointId, authority.endpoint.id),
-          sql`${chatPublications.conversationId} = any(string_to_array(${convIdCsv}, ',')::uuid[])`,
-          eq(chatPublications.state, "published"),
-          ...(oldestDate && !Number.isNaN(oldestDate.getTime())
-            ? [gte(chatPublications.createdAt, oldestDate)]
-            : []),
-          ...(latestDate && !Number.isNaN(latestDate.getTime())
-            ? [lte(chatPublications.createdAt, latestDate)]
-            : []),
-        ),
-      )
-      .orderBy(desc(chatPublications.createdAt))
+      .orderBy(desc(chatActions.createdAt))
       .limit(scanLimit),
   ]);
 
@@ -560,6 +607,23 @@ async function loadAdmittedMessages(
     });
   }
 
+  for (const s of explicitSends) {
+    const text = typeof s.text === "string" ? s.text : "";
+    if (!text) continue;
+    const normalizedThread = normalizeTelegramThreadId(s.targetThreadId);
+    const threadId = normalizedThread ? Number(normalizedThread) : null;
+    messages.push({
+      id: s.id,
+      direction: "outbound",
+      chatId: normalizedChatId,
+      messageThreadId: threadId,
+      providerMessageId: s.messageId,
+      authorId: authority.botUserId,
+      text,
+      createdAt: s.createdAt.toISOString(),
+    });
+  }
+
   return messages.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
@@ -584,16 +648,18 @@ export async function executeTelegramHistory(
   await enforceAndRecordTelegramPrivateSource(db, authority, args.chatId, isPrivateSource);
 
   const limit = args.limit ?? 25;
-  const offset = args.cursor ? Math.max(0, Number.parseInt(args.cursor, 10) || 0) : 0;
   const all = await loadAdmittedMessages(db, authority, args.chatId, {
     messageThreadId: args.messageThreadId,
     oldest: args.oldest,
     latest: args.latest,
-    scanLimit: offset + limit + 1,
+    beforeCursor: args.cursor,
+    scanLimit: limit + 1,
   });
 
-  const slice = all.slice(offset, offset + limit);
-  const nextCursor = offset + limit < all.length ? String(offset + limit) : null;
+  const hasMore = all.length > limit;
+  const slice = all.slice(0, limit);
+  const nextCursor =
+    hasMore && slice.length > 0 ? slice[slice.length - 1]!.createdAt : null;
 
   return {
     chatId: args.chatId,
@@ -694,48 +760,12 @@ export async function executeTelegramFile(
 
   // Follow issueCommentId back to any inbound Telegram source chat, verify live
   // membership, and commit private-source taint BEFORE returning file bytes.
-  if (row.attachment.issueCommentId) {
-    const [inboundSource] = await db
-      .select({
-        externalConversationId: chatConversations.externalConversationId,
-      })
-      .from(chatMessageLinks)
-      .innerJoin(
-        chatConversations,
-        and(
-          eq(chatConversations.id, chatMessageLinks.conversationId),
-          eq(chatConversations.companyId, authority.endpoint.companyId),
-        ),
-      )
-      .where(
-        and(
-          eq(chatMessageLinks.companyId, authority.endpoint.companyId),
-          eq(chatMessageLinks.endpointId, authority.endpoint.id),
-          eq(chatMessageLinks.direction, "inbound"),
-          eq(chatMessageLinks.commentId, row.attachment.issueCommentId),
-        ),
-      )
-      .limit(1);
-
-    if (inboundSource) {
-      const sourceChatId = normalizeTelegramChatId(
-        inboundSource.externalConversationId,
-      );
-      if (sourceChatId) {
-        const { isPrivateSource } = await verifyTelegramChatMembership(
-          authority,
-          sourceChatId,
-          fetchImpl,
-        );
-        await enforceAndRecordTelegramPrivateSource(
-          db,
-          authority,
-          sourceChatId,
-          isPrivateSource,
-        );
-      }
-    }
-  }
+  await enforceTelegramAttachmentSourceAccess(
+    db,
+    authority,
+    row.attachment.issueCommentId,
+    fetchImpl,
+  );
 
   const contentType = row.asset.contentType;
   const byteSize = row.asset.byteSize;
