@@ -87,25 +87,39 @@ export async function executeTelegramChats(
   const limit = args.limit ?? 25;
   const offset = args.cursor ? Math.max(0, Number.parseInt(args.cursor, 10) || 0) : 0;
 
+  const scanLimit = Math.min(offset + limit + 50, 200);
   const [resources, conversations] = await Promise.all([
     db
-      .select()
+      .select({
+        providerResourceId: chatEndpointResources.providerResourceId,
+        label: chatEndpointResources.label,
+        type: chatEndpointResources.type,
+        enabled: chatEndpointResources.enabled,
+        availability: chatEndpointResources.availability,
+      })
       .from(chatEndpointResources)
       .where(
         and(
           eq(chatEndpointResources.companyId, authority.endpoint.companyId),
           eq(chatEndpointResources.endpointId, authority.endpoint.id),
         ),
-      ),
+      )
+      .limit(scanLimit),
     db
-      .select()
+      .select({
+        externalConversationId: chatConversations.externalConversationId,
+        externalThreadId: chatConversations.externalThreadId,
+        isDirectMessage: chatConversations.isDirectMessage,
+      })
       .from(chatConversations)
       .where(
         and(
           eq(chatConversations.companyId, authority.endpoint.companyId),
           eq(chatConversations.endpointId, authority.endpoint.id),
         ),
-      ),
+      )
+      .orderBy(desc(chatConversations.updatedAt))
+      .limit(scanLimit),
   ]);
 
   const candidates = new Map<
@@ -603,7 +617,7 @@ async function loadAdmittedMessages(
       providerMessageId: p.providerMessageId,
       authorId: authority.botUserId,
       text,
-      createdAt: (p.publishedAt ?? p.createdAt).toISOString(),
+      createdAt: p.createdAt.toISOString(),
     });
   }
 

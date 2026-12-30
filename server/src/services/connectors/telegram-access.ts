@@ -107,6 +107,15 @@ export async function telegramBotApiCall<T = unknown>(
     );
   }
 
+  if (response.ok && body === null) {
+    throw new TelegramBotApiError(
+      502,
+      `Telegram ${method} returned an unreadable response body`,
+      "telegram_transport_uncertain",
+      { transportUncertain: true },
+    );
+  }
+
   if (!response.ok || !body?.ok) {
     const status = response.status >= 500 ? 502 : response.status >= 400 ? response.status : 400;
     throw new TelegramBotApiError(

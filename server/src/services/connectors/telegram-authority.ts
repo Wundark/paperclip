@@ -322,40 +322,43 @@ export async function resolveTelegramRunIdentityContext(
     });
   }
 
-  let identityContextId = binding.identityContextId ?? null;
-  let userId: string | null = null;
+  const captured = await captureRunIdentity(db, {
+    companyId: binding.companyId,
+    agentId: binding.agentId,
+    runId: binding.runId,
+  });
+  const cap = captured as {
+    context?: { id?: string; responsibleUserId?: string | null };
+    id?: string;
+    responsibleUserId?: string | null;
+  };
+  const currentUserId =
+    cap.context?.responsibleUserId ?? cap.responsibleUserId ?? null;
+  let identityContextId =
+    cap.context?.id ?? cap.id ?? binding.identityContextId ?? null;
 
-  if (identityContextId) {
+  if (binding.identityContextId) {
     const [ctx] = await db
       .select({ responsibleUserId: runIdentityContexts.responsibleUserId })
       .from(runIdentityContexts)
       .where(
         and(
-          eq(runIdentityContexts.id, identityContextId),
+          eq(runIdentityContexts.id, binding.identityContextId),
           eq(runIdentityContexts.companyId, binding.companyId),
         ),
       )
       .limit(1);
-    userId = ctx?.responsibleUserId ?? null;
-  }
-
-  if (!userId) {
-    const captured = await captureRunIdentity(db, {
-      companyId: binding.companyId,
-      agentId: binding.agentId,
-      runId: binding.runId,
-    });
-    const cap = captured as {
-      context?: { id?: string; responsibleUserId?: string | null };
-      id?: string;
-      responsibleUserId?: string | null;
-    };
-    userId = cap.context?.responsibleUserId ?? cap.responsibleUserId ?? null;
-    identityContextId = cap.context?.id ?? cap.id ?? identityContextId;
+    if (!ctx || !currentUserId || ctx.responsibleUserId !== currentUserId) {
+      throw forbidden(
+        "Task responsible user changed since this Telegram identity context was captured",
+        { code: "telegram_identity_changed" },
+      );
+    }
+    identityContextId = binding.identityContextId;
   }
 
   return {
-    userId,
+    userId: currentUserId,
     identityContextId,
     sourceMessageId: await chatRunSourceMessageId(db, run),
   };
