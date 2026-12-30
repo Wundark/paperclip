@@ -2779,7 +2779,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         if (
           taskEndpoint.provider === "slack" ||
           taskEndpoint.provider === "speko" ||
-          taskEndpoint.provider === "microsoft-teams"
+          taskEndpoint.provider === "microsoft-teams" ||
+          taskEndpoint.provider === "discord"
         ) {
           await resumeExternalConversation(taskTx as unknown as Db, endpoint.companyId, conversation.issueId);
         }
